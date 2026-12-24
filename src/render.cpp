@@ -15,6 +15,13 @@ static HFONT MakeFont(UINT dpi, int dip, int weight) {
                        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
+static COLORREF Blend(COLORREF a, COLORREF b, float t) {
+    int r = (int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t);
+    int g = (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t);
+    int bl = (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t);
+    return RGB(r, g, bl);
+}
+
 static COLORREF DimColor(COLORREF c) {
     return RGB(GetRValue(c) / 3, GetGValue(c) / 3, GetBValue(c) / 3);
 }
@@ -552,7 +559,9 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
         }
     }
 
-    COLORREF btnCol = RGB((int)(180 * rs.btnAlpha + 40), (int)(180 * rs.btnAlpha + 40), (int)(180 * rs.btnAlpha + 40));
+    float alpha = rs.btnAlpha;
+    if (rs.hoverWindow && alpha < 0.75f) alpha = 0.75f;
+    COLORREF btnCol = Blend(kBg, kMuted, alpha);
     DrawGlyphBtn(hdc, rs.addRc, BTN_ADD, rs.hoverBtn == BTN_ADD ? kText : btnCol, false);
     RECT cluster = ButtonClusterRect(w, h, rs.dpi);
     int btn = DpiScale(kButtonSize, rs.dpi);
