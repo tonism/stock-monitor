@@ -55,9 +55,9 @@ build\stock-monitor.exe --self-test
 A build without the self-test, for a release executable:
 
 ```bat
-cmake -S . -B build\release -A x64 -DBUILD_TESTING=OFF
-cmake --build build\release --config Release
-cmake --install build\release --prefix build\release\stage
+cmake -S . -B build\pkg -A x64 -DBUILD_TESTING=OFF
+cmake --build build\pkg --config Release
+cmake --install build\pkg --prefix build\pkg\stage
 ```
 
 ## Code layout
