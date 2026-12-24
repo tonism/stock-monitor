@@ -1,0 +1,13 @@
+build/
+.vs/
+CMakeUserPresets.json
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.res
+*.exp
+*.lib
+stock-monitor.ini
+stock-monitor-selftest.txt

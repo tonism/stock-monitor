@@ -1,0 +1,263 @@
+#include "common.h"
+#include "config.h"
+#include "quotes.h"
+#include "render.h"
+#include "snap.h"
+#include "symbols.h"
+#include "sessions.h"
+#include "trayicon.h"
+#include <memory>
+
+static int gFails;
+
+static void Expect(bool cond, const wchar_t* msg) {
+    if (cond) return;
+    gFails++;
+    fwprintf(stderr, L"FAIL %s\n", msg);
+}
+
+static void TestControls() {
+    RenderState rs{};
+    const UINT scales[] = {96, 120, 144, 192};
+    const HudButton expected[] = {BTN_PIN, BTN_SNAP, BTN_MIN, BTN_CLOSE};
+    for (UINT dpi : scales) {
+        rs.dpi = dpi;
+        int width = MinClientWidth(dpi, 100);
+        RECT buttons = ButtonClusterRect(width, 300, dpi);
+        int step = DpiScale(22, dpi);
+        int y = buttons.top + step / 2;
+        Expect(buttons.left > DpiScale(26, dpi), L"controls clear Add at minimum width");
+        for (int i = 0; i < 4; ++i) {
+            int x = buttons.left + i * step;
+            Expect(HitButton(rs, width, 300, x, y) == expected[i] &&
+                   HitButton(rs, width, 300, x + step - 1, y) == expected[i],
+                   L"Pin, Snap, Minimize, Close hit zones");
+        }
+        Expect(HitButton(rs, width, 300, buttons.right, y) == BTN_NONE, L"button boundary");
+    }
+}
+
+static void TestSnap() {
+    SnapTargets targets;
+    RECT work{-1920, 0, 0, 1040};
+    RECT r{-1913, 730, -1513, 1030};
+    int guides = targets.Adjust(r, 0, 200, 96, &work);
+    Expect(guides == (kGuideLeft | kGuideBottom) && r.left == -1920 && r.bottom == 1040 &&
+           r.right - r.left == 400 && r.bottom - r.top == 300, L"desktop corner on secondary screen");
+
+    targets.windows.push_back({0, 0, 891, 408});
+    r = {8, 418, 708, 760};
+    guides = targets.Adjust(r, 0, 200, 96, nullptr);
+    Expect(guides == (kGuideLeft | kGuideTop) && r.left == 0 && r.top == 408,
+           L"align adjacent HUDs");
+    r = {3000, 418, 3700, 760};
+    Expect(targets.Adjust(r, 0, 200, 96, nullptr) == 0 && r.top == 418,
+           L"far window does not pull the HUD vertically");
+    r = {100, 408, 980, 750};
+    Expect(targets.Adjust(r, WMSZ_RIGHT, 200, 96, nullptr) == kGuideRight &&
+           r.left == 100 && r.right == 991, L"match width with left edge anchored");
+    r = {14, 408, 895, 750};
+    Expect(targets.Adjust(r, WMSZ_LEFT, 200, 96, nullptr) == kGuideLeft &&
+           r.left == 4 && r.right == 895, L"match width with right edge anchored");
+    r = {699, 408, 900, 750};
+    Expect(!targets.Adjust(r, WMSZ_RIGHT, 200, 96, nullptr) && r.right == 900,
+           L"reject snap below minimum width");
+}
+
+static void TestSettings() {
+    wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
+    DWORD len = GetTempPathW(MAX_PATH, dir);
+    if (!len || len >= MAX_PATH || !GetTempFileNameW(dir, L"stm", 0, path)) {
+        Expect(false, L"temporary INI for settings test");
+        return;
+    }
+    Config saved{}, loaded{};
+    ConfigLoad(&saved, path);
+    Expect(saved.count == 3 && saved.snap && saved.topmost, L"new settings defaults");
+    saved.x = -500; saved.y = 50; saved.w = 450; saved.h = 228;
+    saved.snap = false;
+    saved.colors[0] = RGB(3, 214, 75);
+    wcscpy_s(saved.primary, saved.symbols[0]);
+    ConfigSave(&saved);
+    ConfigLoad(&loaded, path);
+    Expect(loaded.hasPos && loaded.x == -500 && loaded.w == 450 &&
+           !loaded.snap && loaded.topmost, L"independent toggle and screen settings");
+    Expect(loaded.count == 3 && loaded.colors[0] == saved.colors[0] &&
+           !wcscmp(loaded.primary, saved.primary), L"watchlist settings round trip");
+    saved.count = 0;
+    saved.primary[0] = 0;
+    ConfigSave(&saved);
+    ConfigLoad(&loaded, path);
+    Expect(loaded.count == 0 && !loaded.primary[0] && !loaded.snap, L"empty watchlist stays empty");
+    DeleteFileW(path);
+}
+
+static void TestTray() {
+    DWORD pixels[kTrayMaxSize * kTrayMaxSize]{};
+    DWORD reference[24 * 24]{};
+    TrayDrawPixels(24, true, 99.0f, reference);
+    TrayDrawPixels(24, true, 99.9f, pixels);
+    Expect(!memcmp(reference, pixels, sizeof(reference)), L"no early x2 before 100 percent");
+    TrayDrawPixels(24, true, 100.0f, pixels);
+    Expect(memcmp(reference, pixels, sizeof(reference)) != 0, L"x2 at 100 percent");
+    TrayDrawPixels(24, true, 800.0f, reference);
+    TrayDrawPixels(24, true, FLT_MAX, pixels);
+    Expect(!memcmp(reference, pixels, sizeof(reference)), L"x9 cap");
+
+    const int sizes[] = {16, 24, 32, kTrayMaxSize};
+    const float samples[] = {0.4f, 3.2f, -19.0f, 100.0f, -200.0f};
+    for (int size : sizes) {
+        for (float pct : samples) {
+            TrayDrawPixels(size, true, pct, pixels);
+            bool clear = false, visible = false, valid = true;
+            for (int i = 0; i < size * size; ++i) {
+                DWORD p = pixels[i], a = p >> 24;
+                DWORD r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                if (p == 0) clear = true;
+                if (r > a || g > a || b > a) valid = false;
+                if (a < 80) continue;
+                visible = true;
+                if (fabsf(pct) < 1 ? (r != g || g != b) : (pct > 0 ? g <= r : r <= g))
+                    valid = false;
+            }
+            Expect(clear && visible && valid, L"transparent tray with correct color and alpha");
+            HICON icon = TrayMakeIcon(size, pixels);
+            Expect(icon != nullptr, L"create tray icon");
+            if (icon) Expect(DestroyIcon(icon) != FALSE, L"destroy tray icon");
+        }
+    }
+    // Compare identical workloads after Windows has initialized each font and icon size.
+    GdiFlush();
+    HANDLE process = GetCurrentProcess();
+    DWORD before = GetGuiResources(process, GR_GDIOBJECTS);
+    DWORD beforeIcons = GetGuiResources(process, GR_USEROBJECTS);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int size : sizes) {
+            for (float pct : samples) {
+                TrayDrawPixels(size, true, pct, pixels);
+                HICON icon = TrayMakeIcon(size, pixels);
+                if (icon) DestroyIcon(icon);
+            }
+        }
+        GdiFlush();
+        DWORD after = GetGuiResources(process, GR_GDIOBJECTS);
+        DWORD afterIcons = GetGuiResources(process, GR_USEROBJECTS);
+        if (after > before || afterIcons > beforeIcons)
+            fwprintf(stderr, L"Tray pass %d: GDI %lu -> %lu, USER %lu -> %lu\n",
+                     pass + 1, before, after, beforeIcons, afterIcons);
+        Expect(after <= before && afterIcons <= beforeIcons, L"tray redraws release native handles");
+    }
+}
+
+static void TestQuotes() {
+    wchar_t out[kSymbolCap];
+    SymbolNormalize(L"btcusd", out, kSymbolCap);
+    Expect(!_wcsicmp(out, L"BTC-USD"), L"alias BTCUSD");
+    SymbolNormalize(L"xauusd", out, kSymbolCap);
+    Expect(!_wcsicmp(out, L"GC=F"), L"alias XAUUSD");
+    SymbolNormalize(L"vix", out, kSymbolCap);
+    Expect(!_wcsicmp(out, L"^VIX"), L"alias VIX");
+    Expect(SymbolValid(L"SPY"), L"valid SPY");
+    Expect(!SymbolValid(L"bad ticker"), L"invalid ticker");
+    SymbolNormalize(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ", out, kSymbolCap);
+    Expect(!SymbolValid(out), L"oversize ticker is not silently truncated");
+
+    const char* spy =
+        "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"SPY\",\"instrumentType\":\"ETF\","
+        "\"exchangeTimezoneName\":\"America/New_York\",\"hasPrePostMarketData\":true,"
+        "\"regularMarketPrice\":10.5,\"previousClose\":10.0,\"regularMarketChangePercent\":5.0,"
+        "\"currentTradingPeriod\":{\"pre\":{\"start\":100,\"end\":200},"
+        "\"regular\":{\"start\":200,\"end\":300},\"post\":{\"start\":300,\"end\":400}},"
+        "\"tradingPeriods\":{\"pre\":[[{\"start\":100,\"end\":200}]],"
+        "\"regular\":[[{\"start\":200,\"end\":300}]],"
+        "\"post\":[[{\"start\":300,\"end\":400}]]}},"
+        "\"timestamp\":[150,250,350],"
+        "\"indicators\":{\"quote\":[{\"open\":[10,10.2,10.4],\"high\":[10.1,10.3,10.6],"
+        "\"low\":[9.9,10.1,10.3],\"close\":[10.0,10.2,10.5]}]}}],\"error\":null}}";
+    QuoteSeries s{};
+    Expect(QuotesParseChart(spy, L"SPY", &s), L"parse SPY");
+    Expect(s.ok && s.barCount == 3, L"SPY bars");
+    Expect(s.market == kMarketSession, L"SPY session market");
+    Expect(!_wcsicmp(s.marketId, L"US"), L"SPY US market");
+    Expect(s.periodCount >= 3, L"SPY periods");
+    Expect(s.hasChange && fabsf(s.changePct - 5.0f) < 0.01f, L"SPY change");
+
+    const char* btc =
+        "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"BTC-USD\",\"instrumentType\":\"CRYPTOCURRENCY\","
+        "\"exchangeTimezoneName\":\"UTC\",\"hasPrePostMarketData\":false,"
+        "\"regularMarketPrice\":100.0,\"previousClose\":80.0,\"regularMarketChangePercent\":25.0},"
+        "\"timestamp\":[1000,4600],"
+        "\"indicators\":{\"quote\":[{\"open\":[90,95],\"high\":[91,101],\"low\":[89,94],"
+        "\"close\":[90,100]}]}}],\"error\":null}}";
+    QuoteSeries c{};
+    Expect(QuotesParseChart(btc, L"BTC-USD", &c), L"parse BTC");
+    Expect(c.market == kMarketContinuous, L"BTC continuous");
+    Expect(c.periodCount == 0, L"BTC no periods");
+
+    const char* lse =
+        "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"MST3.L\",\"instrumentType\":\"ETF\","
+        "\"exchangeName\":\"LSE\",\"fullExchangeName\":\"LSE\","
+        "\"exchangeTimezoneName\":\"Europe/London\",\"hasPrePostMarketData\":false,"
+        "\"regularMarketPrice\":0.84,\"previousClose\":0.70,\"regularMarketChangePercent\":20.0,"
+        "\"currentTradingPeriod\":{\"pre\":{\"start\":90,\"end\":100},"
+        "\"regular\":{\"start\":100,\"end\":200},\"post\":{\"start\":200,\"end\":230}},"
+        "\"tradingPeriods\":[[{\"start\":100,\"end\":200}],[{\"start\":300,\"end\":400}]]},"
+        "\"timestamp\":[150,250,350],"
+        "\"indicators\":{\"quote\":[{\"open\":[0.8,0.8,0.8],\"high\":[0.9,0.9,0.9],"
+        "\"low\":[0.7,0.7,0.7],\"close\":[0.8,0.82,0.84]}]}}],\"error\":null}}";
+    QuoteSeries lon{};
+    Expect(QuotesParseChart(lse, L"MST3.L", &lon), L"parse MST3.L");
+    Expect(lon.market == kMarketSession, L"MST3.L session market");
+    Expect(!_wcsicmp(lon.marketName, L"London"), L"MST3.L London name");
+    Expect(lon.periodCount >= 4, L"MST3.L array periods");
+
+    auto cache = std::make_unique<QuoteCache>();
+    cache->count = 2;
+    cache->series[0] = c;
+    cache->series[1] = s;
+    MarketGroup groups[4]{};
+    int gn = SessionsGroup(cache.get(), groups, 4);
+    Expect(gn == 1, L"only US group");
+    Expect(groups[0].memberCount == 1, L"US members");
+
+    float low[] = {0, 9}, high[] = {0, 11};
+    SessionBlock blocks[4]{};
+    int nb = SessionsBuildBlocks(cache.get(), groups, gn, 240, 260, low, high, blocks, 4);
+    Expect(nb == 1 && blocks[0].start == 200 && blocks[0].end == 300,
+           L"partial session tooltip retains actual hours");
+
+    auto batch = std::make_unique<QuoteCache>(*cache);
+    const wchar_t changed[][kSymbolCap] = {L"MST3.L", L"BTC-USD"};
+    cache->Sync(changed, 2);
+    Expect(!cache->series[0].ok && cache->series[1].lastPrice == c.lastPrice,
+           L"reorder preserves quotes by symbol");
+    Expect(!cache->Merge(*batch) && !cache->series[0].ok, L"edits in flight require follow-up");
+    batch->series[1] = lon;
+    Expect(cache->Merge(*batch) && cache->series[0].lastPrice == lon.lastPrice,
+           L"follow-up matches current watchlist");
+    batch->series[1].ok = false;
+    Expect(cache->Merge(*batch) && cache->series[0].stale &&
+           cache->series[0].lastPrice == lon.lastPrice, L"failed request keeps last good price");
+    cache->Sync(changed, 0);
+    Expect(cache->Merge(*batch) && !cache->count, L"late response cannot restore removed symbols");
+
+    Expect(QuotesParseChart("{\"chart\":{\"error\": null, \"timestamp\":[1,2 ],"
+                            "\"quote\":[{\"close\":[null, 8 ]}]}}", L"A", &s) &&
+           s.barCount == 1 && s.bars[0].t == 2 && s.lastPrice == 8, L"whitespace and null prices");
+    Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[1],\"quote\":[{\"close\":[2]}]",
+                             L"A", &s), L"reject truncated chart");
+    Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[1,2],\"quote\":[{\"close\":[5]}]}}",
+                             L"A", &s), L"reject mismatched timestamps and prices");
+    Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[2,1],\"quote\":[{\"close\":[1,2]}]}}",
+                             L"A", &s), L"reject unordered bars");
+}
+
+int RunSelfTest() {
+    gFails = 0;
+    TestControls();
+    TestSnap();
+    TestSettings();
+    TestTray();
+    TestQuotes();
+    return gFails ? 1 : 0;
+}
