@@ -138,13 +138,23 @@ static void RefreshTray() {
     wcsncpy_s(g.lastTip, tip, _TRUNCATE);
 }
 
+static int VisibleHours() {
+    RECT cr{};
+    if (g.hwnd) GetClientRect(g.hwnd, &cr);
+    return PlotHours(cr, g.dpi, g.render.labelColW);
+}
+
+static void StartRefresh() {
+    if (g.hwnd) gRefresh.Start(g.hwnd, g.cache, VisibleHours(), UnixNow());
+}
+
 static void WatchlistChanged(bool fetch) {
     g.cache.Sync(g.cfg.symbols, g.cfg.count);
     g.render.hoverHitCount = 0;
     ConfigSave(&g.cfg);
     RefreshTray();
     InvalidateRect(g.hwnd, NULL, FALSE);
-    if (fetch) gRefresh.Start(g.hwnd, g.cache);
+    if (fetch) StartRefresh();
 }
 
 static void RaiseHud() {
@@ -472,9 +482,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         CaptureRect();
         SaveSoon();
         InvalidateRect(hwnd, NULL, FALSE);
+        StartRefresh();
         return 0;
     case WM_TIMER:
-        if (wParam == kTimerRefresh) gRefresh.Start(hwnd, g.cache);
+        if (wParam == kTimerRefresh) StartRefresh();
         else if (wParam == kTimerSave) {
             KillTimer(hwnd, kTimerSave);
             CaptureRect();
@@ -493,7 +504,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
     case kFetchMsg:
-        if (gRefresh.Apply(hwnd, g.cache)) {
+        if (gRefresh.Apply(hwnd, g.cache, VisibleHours(), UnixNow())) {
             RefreshTray();
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -746,7 +757,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     CaptureRect();
     RefreshTray();
-    gRefresh.Start(g.hwnd, g.cache);
+    StartRefresh();
     ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
     if (!SetTimer(g.hwnd, kTimerRefresh, kRefreshMs, NULL)) {
         DestroyWindow(g.hwnd);

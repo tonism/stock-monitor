@@ -5,23 +5,42 @@ bool SessionsBarInWindow(const Bar* bar, int64_t t0, int64_t t1) {
     return bar->t >= t0 && bar->t <= t1 && _finite(bar->close);
 }
 
+static void IncludeBar(const Bar& b, float* lo, float* hi, bool* ok) {
+    if (!_finite(b.close)) return;
+    if (!*ok) {
+        *lo = b.low;
+        *hi = b.high;
+        *ok = true;
+        return;
+    }
+    if (b.low < *lo) *lo = b.low;
+    if (b.high > *hi) *hi = b.high;
+}
+
 void SessionsVisibleRange(const QuoteSeries* s, int64_t t0, int64_t t1, float* lo, float* hi, bool* ok) {
     *ok = false;
     *lo = 0;
     *hi = 0;
     if (!s || !s->ok) return;
+    int before = -1, after = -1;
+    bool anyIn = false;
     for (int i = 0; i < s->barCount; i++) {
         const Bar& b = s->bars[i];
-        if (!SessionsBarInWindow(&b, t0, t1)) continue;
-        if (!*ok) {
-            *lo = b.low;
-            *hi = b.high;
-            *ok = true;
-        } else {
-            if (b.low < *lo) *lo = b.low;
-            if (b.high > *hi) *hi = b.high;
+        if (b.t < t0) {
+            before = i;
+            continue;
         }
+        if (b.t > t1) {
+            after = i;
+            break;
+        }
+        IncludeBar(b, lo, hi, ok);
+        anyIn = true;
     }
+    // A closed gap can leave the last print before the window and the next print after it.
+    // The connecting line still crosses the plot, so those endpoints belong in the scale.
+    if (before >= 0 && (anyIn || after >= 0)) IncludeBar(s->bars[before], lo, hi, ok);
+    if (after >= 0 && (anyIn || before >= 0)) IncludeBar(s->bars[after], lo, hi, ok);
     if (*ok && *hi < *lo) {
         float t = *lo;
         *lo = *hi;

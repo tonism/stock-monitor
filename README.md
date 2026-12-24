@@ -8,7 +8,7 @@ Run `stock-monitor.exe` as a normal user. The executable needs no separate C++ r
 
 ## What it shows
 
-Each ticker is its own line, scaled independently so the shapes stay readable when prices differ. One pixel is one clock hour, newest on the right, including nights and weekends. A wider window shows more of the last three months. Closed hours do not invent bars; the last print connects to the next.
+Each ticker is its own line, scaled independently so the shapes stay readable when prices differ. One pixel is one clock hour, newest on the right, including nights and weekends. A wider window shows more history, up to two years. Closed hours do not invent bars; the last print connects to the next.
 
 Regular, pre-market and after-hours sessions appear as grey blocks behind the lines. Tickers that share a market share one set of blocks. 24-hour markets such as `BTC-USD` have none. Hover a block for the market name, session and local hours.
 
@@ -18,7 +18,7 @@ The tray icon shows the primary ticker's change, or the watchlist average when n
 
 ## Data sources and limits
 
-Quotes come from Yahoo Finance's public chart feed, including pre-market and after-hours prints when Yahoo provides them. The feed is delayed and unofficial. A failed refresh keeps the last good prices.
+Quotes come from Yahoo Finance's public chart feed, including pre-market and after-hours prints when Yahoo provides them. The feed is delayed and unofficial. Startup downloads the history the window needs. After that, each minute refreshes only the last day and merges it. A failed refresh keeps the last good prices.
 
 Yahoo symbols work as-is, including suffixes such as `QDVE.DE`. A few common names are mapped: `VIX`, `SPX`, `BTCUSD`, `GOLD`, `WTI` and similar.
 

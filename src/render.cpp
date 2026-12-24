@@ -314,16 +314,20 @@ static int PriceToY(float price, float lo, float hi, const RECT& plot) {
 
 static void DrawSeries(HDC hdc, const QuoteSeries& s, float lo, float hi,
                        const RECT& plot, int64_t t0, int64_t t1, COLORREF color, bool primary, UINT dpi) {
-    POINT pts[kMaxBars];
+    POINT* pts = (POINT*)malloc(sizeof(POINT) * (size_t)(s.barCount > 0 ? s.barCount : 1));
+    if (!pts) return;
+    int first = 0;
+    while (first < s.barCount && s.bars[first].t < t0) ++first;
+    int start = first > 0 ? first - 1 : first;
+    int last = s.barCount - 1;
+    while (last >= 0 && s.bars[last].t > t1) --last;
+    int end = last + 1 < s.barCount ? last + 1 : last;
     int n = 0;
-    for (int i = 0; i < s.barCount; i++) {
+    for (int i = start; i <= end && i < s.barCount; i++) {
         const Bar& b = s.bars[i];
-        if (b.t < t0 - 3600 || b.t > t1 + 3600) continue;
-        if (n < kMaxBars) {
-            pts[n].x = TimeToX(b.t, t0, plot);
-            pts[n].y = PriceToY(b.close, lo, hi, plot);
-            n++;
-        }
+        pts[n].x = TimeToX(b.t, t0, plot);
+        pts[n].y = PriceToY(b.close, lo, hi, plot);
+        n++;
     }
     if (n < 2) {
         if (n == 1) {
@@ -332,6 +336,7 @@ static void DrawSeries(HDC hdc, const QuoteSeries& s, float lo, float hi,
             FillRect(hdc, &d, br);
             DeleteObject(br);
         }
+        free(pts);
         return;
     }
     if (primary) {
@@ -348,6 +353,7 @@ static void DrawSeries(HDC hdc, const QuoteSeries& s, float lo, float hi,
     Polyline(hdc, pts, n);
     SelectObject(hdc, old);
     DeleteObject(pen);
+    free(pts);
 }
 
 void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel& model) {
@@ -385,7 +391,8 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
     }
 
     MarketGroup groups[kMaxInstruments]{};
-    SessionBlock blocks[kMaxPeriods]{};
+    SessionBlock* blocks = (SessionBlock*)calloc((size_t)kMaxPeriods, sizeof(SessionBlock));
+    if (!blocks) return;
     int groupCount = cache ? SessionsGroup(cache, groups, kMaxInstruments) : 0;
     int blockCount = cache ? SessionsBuildBlocks(cache, groups, groupCount, t0, t1, visMin, visMax,
                                                  blocks, kMaxPeriods) : 0;
@@ -596,4 +603,5 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
     }
 
     BitBlt(dest, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    free(blocks);
 }

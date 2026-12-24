@@ -30,11 +30,13 @@ struct QuoteSeries {
     MarketKind market;
     bool ok;
     bool stale;
+    bool partial;
     bool hasChange;
     float lastPrice;
     float prevClose;
     float changePct;
     wchar_t error[80];
+    wchar_t historyRange[8];
     int barCount;
     Bar bars[kMaxBars];
     int periodCount;
@@ -51,5 +53,9 @@ struct QuoteCache {
 };
 
 bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out);
-bool QuotesFetchOne(const wchar_t* symbol, QuoteSeries* out);
+const wchar_t* QuotesHistoryRange(int hours);
+bool QuotesNeedsHistory(const QuoteSeries& series, int hours, int64_t now);
+bool QuotesFetchOne(const wchar_t* symbol, const wchar_t* range, QuoteSeries* out);
 void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched);
+// Returns false when the short update does not overlap the stored bars.
+bool QuotesMergeRecent(QuoteSeries* dst, const QuoteSeries* fetched);

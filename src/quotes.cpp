@@ -3,7 +3,7 @@
 #include <winhttp.h>
 
 // Preserve existing series by symbol, not by their former position in the watchlist.
-// A full QuoteCache is over half a MiB, so don't build a second one on the UI stack.
+// A full QuoteCache is several MiB, so don't build a second one on the UI stack.
 void QuoteCache::Sync(const wchar_t symbols[][kSymbolCap], int symbolCount) {
     const int slots = count > symbolCount ? count : symbolCount;
     for (int i = count; i < slots; ++i) series[i].symbol[0] = 0;
@@ -28,6 +28,7 @@ bool QuoteCache::Merge(const QuoteCache& fetched) {
         int k = 0;
         while (k < fetched.count && _wcsicmp(series[i].symbol, fetched.series[k].symbol)) ++k;
         if (k == fetched.count) covered = false;
+        else if (fetched.series[k].partial) QuotesMergeRecent(&series[i], &fetched.series[k]);
         else QuotesCopyKeepOld(&series[i], &fetched.series[k]);
     }
     return covered;
@@ -345,20 +346,30 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
         return false;
     }
 
-    int64_t stamps[kMaxBars];
-    float closes[kMaxBars], highs[kMaxBars], lows[kMaxBars], opens[kMaxBars];
+    int64_t* stamps = (int64_t*)malloc(sizeof(int64_t) * kMaxBars);
+    float* closes = (float*)malloc(sizeof(float) * kMaxBars);
+    float* highs = (float*)malloc(sizeof(float) * kMaxBars);
+    float* lows = (float*)malloc(sizeof(float) * kMaxBars);
+    float* opens = (float*)malloc(sizeof(float) * kMaxBars);
+    if (!stamps || !closes || !highs || !lows || !opens) {
+        free(stamps); free(closes); free(highs); free(lows); free(opens);
+        wcsncpy_s(out->error, L"out of memory", _TRUNCATE);
+        return false;
+    }
     int ns = ParseArray(ts, stamps, kMaxBars, int64_t{0}, ParseI64);
     int nc = ParseArray(closeK, closes, kMaxBars, NAN, ParseF64);
     int nh = highK ? ParseArray(highK, highs, kMaxBars, NAN, ParseF64) : 0;
     int nl = lowK ? ParseArray(lowK, lows, kMaxBars, NAN, ParseF64) : 0;
     int no = openK ? ParseArray(openK, opens, kMaxBars, NAN, ParseF64) : 0;
     if (ns != nc) {
+        free(stamps); free(closes); free(highs); free(lows); free(opens);
         wcsncpy_s(out->error, L"mismatched bars", _TRUNCATE);
         return false;
     }
     for (int i = 0; i < ns; i++) {
         if (stamps[i] <= 0 || !_finite(closes[i])) continue;
         if (out->barCount && stamps[i] < out->bars[out->barCount - 1].t) {
+            free(stamps); free(closes); free(highs); free(lows); free(opens);
             wcsncpy_s(out->error, L"unordered bars", _TRUNCATE);
             return false;
         }
@@ -371,6 +382,7 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
         if (b.high < b.close) b.high = b.close;
         if (b.low > b.close) b.low = b.close;
     }
+    free(stamps); free(closes); free(highs); free(lows); free(opens);
     if (out->barCount == 0) {
         wcsncpy_s(out->error, L"empty", _TRUNCATE);
         return false;
@@ -440,8 +452,8 @@ static bool HttpGet(const wchar_t* host, const wchar_t* path, char** body) {
     }
     char* buf = nullptr;
     DWORD used = 0, cap = 0;
-    // Three months of hourly data is normally well below 1 MiB, even decoded.
-    constexpr DWORD maxBody = 4 * 1024 * 1024;
+    // Two years of hourly bars stays within a few MiB, even decoded.
+    constexpr DWORD maxBody = 8 * 1024 * 1024;
     while (ok) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(req, &avail)) { ok = FALSE; break; }
@@ -490,7 +502,29 @@ static void UrlEncodeSymbol(const wchar_t* symbol, wchar_t* out, int cap) {
     out[n] = 0;
 }
 
-bool QuotesFetchOne(const wchar_t* symbol, QuoteSeries* out) {
+const wchar_t* QuotesHistoryRange(int hours) {
+    if (hours <= 90 * 24) return L"3mo";
+    if (hours <= 180 * 24) return L"6mo";
+    if (hours <= 365 * 24) return L"1y";
+    return L"2y";
+}
+
+static int HistoryRank(const wchar_t* range) {
+    if (!range || !range[0]) return 0;
+    if (!_wcsicmp(range, L"3mo")) return 1;
+    if (!_wcsicmp(range, L"6mo")) return 2;
+    if (!_wcsicmp(range, L"1y")) return 3;
+    if (!_wcsicmp(range, L"2y")) return 4;
+    return 0;
+}
+
+bool QuotesNeedsHistory(const QuoteSeries& series, int hours, int64_t now) {
+    if (!series.ok || series.barCount < 1 || hours < 1) return true;
+    if (now - series.bars[0].t >= (int64_t)hours * 3600) return false;
+    return HistoryRank(series.historyRange) < HistoryRank(QuotesHistoryRange(hours));
+}
+
+bool QuotesFetchOne(const wchar_t* symbol, const wchar_t* range, QuoteSeries* out) {
     wchar_t keep[kSymbolCap];
     wcsncpy_s(keep, symbol ? symbol : L"", _TRUNCATE);
     *out = {};
@@ -498,7 +532,8 @@ bool QuotesFetchOne(const wchar_t* symbol, QuoteSeries* out) {
     wchar_t enc[3 * kSymbolCap + 1], path[256];
     UrlEncodeSymbol(keep, enc, _countof(enc));
     _snwprintf_s(path, _TRUNCATE,
-                 L"/v8/finance/chart/%s?interval=60m&range=3mo&includePrePost=true", enc);
+                 L"/v8/finance/chart/%s?interval=60m&range=%s&includePrePost=true",
+                 enc, range && range[0] ? range : L"3mo");
     char* body = nullptr;
     if (!HttpGet(L"query1.finance.yahoo.com", path, &body) &&
         !HttpGet(L"query2.finance.yahoo.com", path, &body)) {
@@ -507,12 +542,15 @@ bool QuotesFetchOne(const wchar_t* symbol, QuoteSeries* out) {
     }
     bool ok = QuotesParseChart(body, keep, out);
     free(body);
+    if (ok && range && !_wcsicmp(range, L"1d")) out->partial = true;
+    else if (ok) wcsncpy_s(out->historyRange, range && range[0] ? range : L"3mo", _TRUNCATE);
     return ok;
 }
 
 void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched) {
     if (fetched->ok) {
         *dst = *fetched;
+        dst->partial = false;
         return;
     }
     if (dst->ok) {
@@ -521,4 +559,55 @@ void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched) {
         return;
     }
     *dst = *fetched;
+}
+
+static void CopyQuoteMeta(QuoteSeries* dst, const QuoteSeries* src) {
+    dst->market = src->market;
+    wcsncpy_s(dst->marketId, src->marketId, _TRUNCATE);
+    wcsncpy_s(dst->marketName, src->marketName, _TRUNCATE);
+    dst->lastPrice = src->lastPrice;
+    dst->prevClose = src->prevClose;
+    dst->changePct = src->changePct;
+    dst->hasChange = src->hasChange;
+    dst->ok = true;
+    dst->stale = false;
+    dst->partial = false;
+    dst->error[0] = 0;
+}
+
+bool QuotesMergeRecent(QuoteSeries* dst, const QuoteSeries* fetched) {
+    if (!fetched->ok) {
+        QuotesCopyKeepOld(dst, fetched);
+        return true;
+    }
+    if (!dst->ok || dst->barCount < 1) {
+        *dst = *fetched;
+        dst->partial = false;
+        return true;
+    }
+
+    const int64_t prevNewest = dst->bars[dst->barCount - 1].t;
+    CopyQuoteMeta(dst, fetched);
+    for (int i = 0; i < fetched->barCount; i++) {
+        const Bar& bar = fetched->bars[i];
+        int at = dst->barCount;
+        while (at > 0 && dst->bars[at - 1].t > bar.t) --at;
+        if (at > 0 && dst->bars[at - 1].t == bar.t) {
+            dst->bars[at - 1] = bar;
+            continue;
+        }
+        if (dst->barCount >= kMaxBars) {
+            memmove(dst->bars, dst->bars + 1, sizeof(Bar) * (kMaxBars - 1));
+            dst->barCount = kMaxBars - 1;
+            if (at > 0) --at;
+        }
+        memmove(dst->bars + at + 1, dst->bars + at, sizeof(Bar) * (dst->barCount - at));
+        dst->bars[at] = bar;
+        dst->barCount++;
+    }
+    for (int i = 0; i < fetched->periodCount; i++)
+        AddPeriod(dst, fetched->periods[i].start, fetched->periods[i].end, fetched->periods[i].kind);
+
+    // A short response that starts after the stored history left a hole.
+    return fetched->bars[0].t <= prevNewest + 3600;
 }

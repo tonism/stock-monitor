@@ -58,10 +58,10 @@ enum {
 };
 
 static const int kMaxInstruments = 8;
-static const int kMaxBars = 2400;
-static const int kMaxPeriods = 512;
+static const int kMaxBars = 18000;
+static const int kMaxPeriods = 2048;
 static const int kSymbolCap = 24;
-static const int kRefreshMs = 120000;
+static const int kRefreshMs = 60000;
 
 inline int DpiScale(int logical, UINT dpi) {
     return MulDiv(logical, (int)dpi, 96);

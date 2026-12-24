@@ -35,6 +35,9 @@ endif()
 target_link_libraries(stock-monitor PRIVATE
   user32 gdi32 shell32 dwmapi winhttp comdlg32
 )
+if(MSVC)
+  target_link_options(stock-monitor PRIVATE /STACK:8388608)
+endif()
 
 set_target_properties(stock-monitor PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

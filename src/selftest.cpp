@@ -174,7 +174,13 @@ static void TestQuotes() {
         "\"timestamp\":[150,250,350],"
         "\"indicators\":{\"quote\":[{\"open\":[10,10.2,10.4],\"high\":[10.1,10.3,10.6],"
         "\"low\":[9.9,10.1,10.3],\"close\":[10.0,10.2,10.5]}]}}],\"error\":null}}";
-    QuoteSeries s{};
+    static QuoteSeries s, c, lon, have, recent, hole;
+    s = {};
+    c = {};
+    lon = {};
+    have = {};
+    recent = {};
+    hole = {};
     Expect(QuotesParseChart(spy, L"SPY", &s), L"parse SPY");
     Expect(s.ok && s.barCount == 3, L"SPY bars");
     Expect(s.market == kMarketSession, L"SPY session market");
@@ -189,10 +195,13 @@ static void TestQuotes() {
         "\"timestamp\":[1000,4600],"
         "\"indicators\":{\"quote\":[{\"open\":[90,95],\"high\":[91,101],\"low\":[89,94],"
         "\"close\":[90,100]}]}}],\"error\":null}}";
-    QuoteSeries c{};
     Expect(QuotesParseChart(btc, L"BTC-USD", &c), L"parse BTC");
     Expect(c.market == kMarketContinuous, L"BTC continuous");
     Expect(c.periodCount == 0, L"BTC no periods");
+    float gapLo = 0, gapHi = 0;
+    bool gapOk = false;
+    SessionsVisibleRange(&c, 2000, 4000, &gapLo, &gapHi, &gapOk);
+    Expect(gapOk && gapLo == 89 && gapHi == 101, L"closed gap keeps the prints on both sides");
 
     const char* lse =
         "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"MST3.L\",\"instrumentType\":\"ETF\","
@@ -205,7 +214,6 @@ static void TestQuotes() {
         "\"timestamp\":[150,250,350],"
         "\"indicators\":{\"quote\":[{\"open\":[0.8,0.8,0.8],\"high\":[0.9,0.9,0.9],"
         "\"low\":[0.7,0.7,0.7],\"close\":[0.8,0.82,0.84]}]}}],\"error\":null}}";
-    QuoteSeries lon{};
     Expect(QuotesParseChart(lse, L"MST3.L", &lon), L"parse MST3.L");
     Expect(lon.market == kMarketSession, L"MST3.L session market");
     Expect(!_wcsicmp(lon.marketName, L"London"), L"MST3.L London name");
@@ -250,6 +258,38 @@ static void TestQuotes() {
                              L"A", &s), L"reject mismatched timestamps and prices");
     Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[2,1],\"quote\":[{\"close\":[1,2]}]}}",
                              L"A", &s), L"reject unordered bars");
+
+    Expect(!wcscmp(QuotesHistoryRange(800), L"3mo"), L"short window uses 3mo");
+    Expect(!wcscmp(QuotesHistoryRange(3000), L"6mo"), L"wide window uses 6mo");
+    Expect(!wcscmp(QuotesHistoryRange(5000), L"1y"), L"very wide window uses 1y");
+    Expect(!wcscmp(QuotesHistoryRange(9000), L"2y"), L"widest window uses 2y");
+
+    have.ok = true;
+    have.barCount = 2;
+    have.bars[0] = {1000, 1, 1, 1, 1};
+    have.bars[1] = {4600, 2, 2, 2, 2};
+    have.lastPrice = 2;
+    Expect(QuotesNeedsHistory(have, 3, 4600 + 3600), L"history shorter than the window");
+    Expect(!QuotesNeedsHistory(have, 1, 4600 + 1800), L"history covers the window");
+    wcscpy_s(have.historyRange, L"2y");
+    Expect(!QuotesNeedsHistory(have, 9000, 4600 + 3600), L"widest stored range is not fetched again");
+    have.historyRange[0] = 0;
+
+    recent.ok = true;
+    recent.partial = true;
+    recent.barCount = 2;
+    recent.bars[0] = {4600, 3, 3, 3, 3};
+    recent.bars[1] = {8200, 4, 4, 4, 4};
+    recent.lastPrice = 4.5f;
+    Expect(QuotesMergeRecent(&have, &recent), L"recent bars overlap stored history");
+    Expect(have.barCount == 3 && have.bars[1].close == 3 && have.bars[2].t == 8200 &&
+           have.lastPrice == 4.5f, L"recent refresh updates and appends bars");
+
+    hole.ok = true;
+    hole.partial = true;
+    hole.barCount = 1;
+    hole.bars[0] = {20000, 5, 5, 5, 5};
+    Expect(!QuotesMergeRecent(&have, &hole), L"recent refresh reports a hole");
 }
 
 int RunSelfTest() {
