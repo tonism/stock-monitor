@@ -568,7 +568,7 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
     RECT cell{cluster.left, cluster.top, cluster.left + btn, cluster.bottom};
     for (HudButton id : kWindowButtons) {
         bool active = (id == BTN_PIN && rs.topmost) || (id == BTN_SNAP && rs.snap);
-        DrawGlyphBtn(hdc, cell, id, rs.hoverBtn == id ? kText : btnCol, active);
+        DrawGlyphBtn(hdc, cell, id, (active || rs.hoverBtn == id) ? kText : btnCol, active);
         OffsetRect(&cell, btn, 0);
     }
 
