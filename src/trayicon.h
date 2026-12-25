@@ -9,4 +9,4 @@ bool TrayUpdate(HWND hwnd, HICON icon, const wchar_t* tip);
 int TrayIconSize();
 void TrayDrawPixels(int size, bool has, float changePct, DWORD* px);
 HICON TrayMakeIcon(int size, const DWORD* px);
-void TrayShowMenu(HWND hwnd, bool visible, bool topmost);
+void TrayShowMenu(HWND hwnd, bool visible, bool topmost, bool autostart);

@@ -8,6 +8,9 @@ add_executable(stock-monitor WIN32
   src/quotes.cpp
   src/refresh.cpp
   src/sessions.cpp
+  src/season.cpp
+  src/move.cpp
+  src/reward.cpp
   src/snap.cpp
   src/render.cpp
   src/trayicon.cpp
@@ -15,7 +18,7 @@ add_executable(stock-monitor WIN32
   src/stock-monitor.manifest
 )
 set_property(SOURCE src/stock-monitor.rc APPEND PROPERTY
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/stock-monitor.ico")
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/stock-monitor.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/stock-monitor.manifest")
 
 target_compile_features(stock-monitor PRIVATE cxx_std_17)
 target_compile_definitions(stock-monitor PRIVATE
@@ -33,7 +36,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(stock-monitor PRIVATE
-  user32 gdi32 shell32 dwmapi winhttp comdlg32
+  user32 gdi32 shell32 dwmapi winhttp comdlg32 advapi32
 )
 if(MSVC)
   target_link_options(stock-monitor PRIVATE /STACK:8388608)
@@ -54,3 +57,4 @@ endif()
 
 # Never stage the working directory: it can include personal settings and test artifacts.
 install(TARGETS stock-monitor RUNTIME DESTINATION .)
+install(FILES LICENSE DESTINATION .)

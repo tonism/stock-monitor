@@ -5,6 +5,9 @@
 #include "snap.h"
 #include "symbols.h"
 #include "sessions.h"
+#include "season.h"
+#include "move.h"
+#include "reward.h"
 #include "trayicon.h"
 #include <memory>
 
@@ -62,22 +65,25 @@ static void TestControls() {
 
     RenderState fonts{};
     RenderInit(&fonts, 96);
-    QuoteCache empty{};
-    Expect(MinClientHeight(fonts, &empty, L"") == HeadingHeight(96),
+    auto cache = std::make_unique<QuoteCache>();
+    Expect(MinClientHeight(fonts, cache.get(), L"") == HeadingHeight(96),
            L"empty watchlist minimum is the heading line");
-    QuoteCache two{};
-    two.count = 2;
-    wcscpy_s(two.series[0].symbol, L"BTC-USD");
-    wcscpy_s(two.series[1].symbol, L"MSTR");
-    int stacked = DpiScale(4, 96) + DpiScale(22, 96) + fonts.labelH + fonts.labelBoldH + DpiScale(2, 96);
-    Expect(MinClientHeight(fonts, &two, L"MSTR") == stacked,
-           L"each instrument adds its own label height");
+    cache->count = 2;
+    wcscpy_s(cache->series[0].symbol, L"BTC-USD");
+    wcscpy_s(cache->series[1].symbol, L"MSTR");
+    int stacked = DpiScale(2, 96) + fonts.labelH + fonts.labelBoldH + DpiScale(2, 96);
+    if (stacked < HeadingHeight(96)) stacked = HeadingHeight(96);
+    int panelMin = MovePanelHeight(96, fonts.labelH) + kRewardLines * fonts.labelH +
+                   SeasonPanelMinHeight(96);
+    int twoMin = stacked > panelMin ? stacked : panelMin;
+    Expect(MinClientHeight(fonts, cache.get(), L"MSTR") == twoMin,
+           L"minimum height fits both the label stack and dashboard");
 
     HDC screen = GetDC(nullptr);
     HDC dc = CreateCompatibleDC(screen);
     int paintW = 320;
     int paintH = HeadingHeight(96);
-    HBITMAP bmp = CreateCompatibleBitmap(screen, paintW, paintH);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, 1200, 800);
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
     RECT client{0, 0, paintW, paintH};
     ChartModel model{};
@@ -96,6 +102,60 @@ static void TestControls() {
            GetPixel(dc, 0, paintH / 2) == kBorder && GetPixel(dc, paintW - 1, paintH / 2) == kBorder &&
            GetPixel(dc, paintW / 2, paintH - 1) == kBorder && GetPixel(dc, 1, 1) == kBg,
            L"window edge is a 1px dark gray border");
+    for (int i = 0; i < 2; ++i) {
+        QuoteSeries& series = cache->series[i];
+        series.ok = true;
+        series.market = kMarketSession;
+        series.prevClose = 10;
+        series.barCount = 2;
+        series.bars[0] = {3600, 10, 20, 10, 15};
+        series.lastPrice = i == 0 ? 20.0f : 10.0f;
+        series.bars[1] = {7200, 15, 20, 10, series.lastPrice};
+    }
+    model.cache = cache.get();
+    model.now = 7200;
+    model.moveSymbol = cache->series[0].symbol;
+    model.seasonSymbol = cache->series[1].symbol;
+    SeasonView season{};
+    SeasonBuild(cache->series[1], 1, model.now, &season);
+    model.seasonView = &season;
+    RewardBook book{};
+    for (auto& q : book.quotes) q.ok = true;
+    book.quotes[Gold].week = 3;
+    RewardView reward = RewardBuild(book);
+    model.reward = &reward;
+    for (UINT dpi : scales) {
+        RenderSetDpi(&fonts, dpi);
+        client = {0, 0, 1000, MinClientHeight(fonts, cache.get(), L"")};
+        RenderPaint(fonts, dc, client, model);
+        RECT symbol = fonts.seasonSymbolRc, years = fonts.seasonYearsRc;
+        Expect(!IsRectEmpty(&symbol) && !IsRectEmpty(&years) &&
+               HitSeason(fonts, years.left, years.top) == 2 &&
+               HitMove(fonts, fonts.moveSymbolRc.left, fonts.moveSymbolRc.top),
+               L"dashboard controls fit at minimum height");
+        Expect(fonts.labels[0].rc.top == DpiScale(2, dpi) &&
+               fonts.labels[1].rc.bottom == client.bottom - DpiScale(2, dpi),
+               L"opposite chart endpoints keep their own labels");
+        int x = fonts.moveSymbolRc.left;
+        int y = fonts.moveSymbolRc.bottom + 2 * DpiScale(2, dpi) + fonts.labelH;
+        int end = client.right - DpiScale(4, dpi) - 1;
+        Expect(GetPixel(dc, x, y - 1) == kText && GetPixel(dc, x, y + 3) == kText &&
+               GetPixel(dc, end, y + 1) == kLineColors[0] &&
+               GetPixel(dc, end, y) == GetPixel(dc, end, y + 2) &&
+               GetPixel(dc, end, y) != kLineColors[0] &&
+               GetPixel(dc, x + 1, y + 1) != GetPixel(dc, end, y + 1),
+               L"five-pixel white reference and faded three-pixel move at any DPI");
+        client.bottom += 100;
+        RenderPaint(fonts, dc, client, model);
+        Expect(EqualRect(&symbol, &fonts.seasonSymbolRc) && EqualRect(&years, &fonts.seasonYearsRc),
+               L"seasonal controls stay anchored on vertical resize");
+    }
+    GdiFlush();
+    const DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    for (int i = 0; i < 12; ++i) RenderPaint(fonts, dc, client, model);
+    GdiFlush();
+    Expect(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= before,
+           L"dashboard repaint releases GDI handles");
     SelectObject(dc, oldBmp);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -153,12 +213,52 @@ static void TestSettings() {
            !loaded.snap && loaded.topmost, L"independent toggle and screen settings");
     Expect(loaded.count == 3 && loaded.colors[0] == saved.colors[0] &&
            !wcscmp(loaded.primary, saved.primary), L"watchlist settings round trip");
+    saved.seasonYears = 4;
+    saved.seasonPlaced = true;
+    wcscpy_s(saved.seasonSymbol, saved.symbols[0]);
+    ConfigSave(&saved);
+    ConfigLoad(&loaded, path);
+    Expect(loaded.seasonYears == 4 && loaded.seasonPlaced &&
+           !wcscmp(loaded.seasonSymbol, saved.symbols[0]), L"season panel settings round trip");
+    wcscpy_s(saved.moveSymbol, saved.symbols[1]);
+    ConfigSave(&saved);
+    ConfigLoad(&loaded, path);
+    Expect(!wcscmp(loaded.moveSymbol, saved.symbols[1]), L"daily move ticker round trip");
+    wcscpy_s(loaded.seasonSymbol, loaded.moveSymbol);
+    loaded.RetargetSymbol(1, L"NVDA");
+    wcscpy_s(loaded.symbols[1], L"NVDA");
+    Expect(!wcscmp(loaded.PanelSymbol(loaded.moveSymbol), L"NVDA") &&
+           !wcscmp(loaded.PanelSymbol(loaded.seasonSymbol), L"NVDA"), L"both panels follow a rename");
+    loaded.RetargetSymbol(1, L"");
+    Expect(!loaded.moveSymbol[0] && !loaded.seasonSymbol[0] &&
+           !wcscmp(loaded.PanelSymbol(loaded.seasonSymbol), loaded.primary),
+           L"removed panel selections fall back to primary");
     saved.count = 0;
     saved.primary[0] = 0;
     ConfigSave(&saved);
     ConfigLoad(&loaded, path);
     Expect(loaded.count == 0 && !loaded.primary[0] && !loaded.snap, L"empty watchlist stays empty");
     DeleteFileW(path);
+}
+
+static void TestAutostart() {
+    static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    static const wchar_t kRunValue[] = L"stock-monitor";
+    wchar_t original[MAX_PATH * 2]{};
+    DWORD type = 0, size = sizeof(original);
+    bool had = false;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        had = RegQueryValueExW(key, kRunValue, NULL, &type, (LPBYTE)original, &size) == ERROR_SUCCESS;
+        RegCloseKey(key);
+    }
+    Expect(AutostartSet(true) && AutostartIsEnabled(), L"Start with Windows writes the Run key");
+    Expect(AutostartSet(false) && !AutostartIsEnabled(), L"Start with Windows removes the Run key");
+    if (had && RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(key, kRunValue, 0, type, (const BYTE*)original, size);
+        RegCloseKey(key);
+    }
+    Expect(AutostartIsEnabled() == had, L"autostart test restores the previous Run value");
 }
 
 static void TestTray() {
@@ -298,12 +398,20 @@ static void TestQuotes() {
     Expect(groups[0].memberCount == 1, L"US members");
 
     float low[] = {0, 9}, high[] = {0, 11};
-    SessionBlock blocks[4]{};
-    int nb = SessionsBuildBlocks(cache.get(), groups, gn, 240, 260, low, high, blocks, 4);
-    Expect(nb == 1 && blocks[0].start == 200 && blocks[0].end == 300,
+    std::vector<SessionBlock> blocks;
+    SessionsBuildBlocks(cache.get(), groups, gn, 240, 260, low, high, blocks);
+    Expect(blocks.size() == 1 && blocks[0].start == 200 && blocks[0].end == 300,
            L"partial session tooltip retains actual hours");
 
     auto batch = std::make_unique<QuoteCache>(*cache);
+    cache->series[0] = s;
+    cache->series[0].periods[0] = {200, 300, kSessRegular};
+    cache->series[0].periodCount = 1;
+    gn = SessionsGroup(cache.get(), groups, 4);
+    SessionsBuildBlocks(cache.get(), groups, gn, 0, 500, low, high, blocks);
+    Expect(blocks.size() == 3 && blocks[0].kind == kSessPre && blocks[2].kind == kSessPost,
+           L"first listing cannot hide pre/post sessions or duplicate regular hours");
+    cache->series[0] = c;
     const wchar_t changed[][kSymbolCap] = {L"MST3.L", L"BTC-USD"};
     cache->Sync(changed, 2);
     Expect(!cache->series[0].ok && cache->series[1].lastPrice == c.lastPrice,
@@ -327,6 +435,22 @@ static void TestQuotes() {
                              L"A", &s), L"reject mismatched timestamps and prices");
     Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[2,1],\"quote\":[{\"close\":[1,2]}]}}",
                              L"A", &s), L"reject unordered bars");
+    Expect(!QuotesParseChart("{\"chart\":{\"timestamp\":[1,2],\"quote\":[{\"close\":[1,2],\"low\":[1]}]}}",
+                             L"A", &s), L"reject misaligned optional price arrays");
+    const char* afterHours =
+        "{\"chart\":{\"instrumentType\":\"EQUITY\",\"hasPrePostMarketData\":true,"
+        "\"regularMarketPrice\":100,\"regularMarketTime\":300,\"regularMarketChangePercent\":0,"
+        "\"previousClose\":100,\"currentTradingPeriod\":{\"post\":{\"start\":300,\"end\":400}},"
+        "\"timestamp\":[250,350],\"quote\":[{\"close\":[100,110]}]}}";
+    Expect(QuotesParseChart(afterHours, L"TEST", &s) && s.lastPrice == 110 && s.priceTime == 350 &&
+           s.hasChange && fabsf(s.changePct - 10) < 0.01f, L"after-hours quote agrees with line and tray");
+    const char* preMarket =
+        "{\"chart\":{\"instrumentType\":\"EQUITY\",\"hasPrePostMarketData\":true,"
+        "\"regularMarketPrice\":100,\"regularMarketTime\":300,\"previousClose\":75,"
+        "\"currentTradingPeriod\":{\"pre\":{\"start\":900,\"end\":1000}},"
+        "\"timestamp\":[250,950],\"quote\":[{\"close\":[100,95]}]}}";
+    Expect(QuotesParseChart(preMarket, L"TEST", &s) && s.prevClose == 100 && s.lastPrice == 95 &&
+           s.hasChange && fabsf(s.changePct + 5) < 0.01f, L"premarket uses the most recent regular close");
 
     Expect(!wcscmp(QuotesHistoryRange(800), L"3mo"), L"short window uses 3mo");
     Expect(!wcscmp(QuotesHistoryRange(3000), L"6mo"), L"wide window uses 6mo");
@@ -353,12 +477,248 @@ static void TestQuotes() {
     Expect(QuotesMergeRecent(&have, &recent), L"recent bars overlap stored history");
     Expect(have.barCount == 3 && have.bars[1].close == 3 && have.bars[2].t == 8200 &&
            have.lastPrice == 4.5f, L"recent refresh updates and appends bars");
+    recent.bars[1].t = 8250;
+    Expect(QuotesMergeRecent(&have, &recent) && have.barCount == 3 && have.bars[2].t == 8250,
+           L"provisional timestamps don't accumulate on each poll");
+    recent.bars[1].t = 8230;
+    Expect(QuotesMergeRecent(&have, &recent) && have.bars[2].t == 8250,
+           L"older short responses cannot roll back the chart");
+    have.priceTime = 8400;
+    recent.bars[1].t = 8250;
+    recent.priceTime = 8300;
+    recent.lastPrice = 3;
+    Expect(QuotesMergeRecent(&have, &recent) && have.lastPrice == 4.5f,
+           L"older quote within the same candle cannot roll back the price");
 
     hole.ok = true;
     hole.partial = true;
     hole.barCount = 1;
     hole.bars[0] = {20000, 5, 5, 5, 5};
-    Expect(!QuotesMergeRecent(&have, &hole), L"recent refresh reports a hole");
+    Expect(!QuotesMergeRecent(&have, &hole) && have.barCount == 3 && have.lastPrice == 4.5f &&
+           QuotesNeedsHistory(have, 1, 20000), L"gap preserves good history until a full fetch");
+    have.historyGap = false;
+    have.refreshedAt = 19900;
+    Expect(QuotesMergeRecent(&have, &hole) && have.barCount == 4,
+           L"normal reopening after a recently observed closure is not a gap");
+
+    cache->count = batch->count = 1;
+    cache->series[0] = {};
+    batch->series[0] = {};
+    wcscpy_s(cache->series[0].symbol, L"BAD");
+    wcscpy_s(batch->series[0].symbol, L"BAD");
+    Expect(cache->Merge(*batch) && !cache->series[0].ok,
+           L"failed first request does not queue another batch");
+    Expect(RefreshDue(1000, 0, false, 3600) && !RefreshDue(1299, 1000, false, 3600) &&
+           RefreshDue(1300, 1000, false, 3600) && !RefreshDue(4599, 1000, true, 3600) &&
+           RefreshDue(4600, 1000, true, 3600) && RefreshDue(900, 1000, true, 3600),
+           L"slow feeds back off on failure, respect success interval and recover on clock rollback");
+}
+
+static void TestSeason() {
+    Expect(SeasonStartYear(2026, 1) == 2026, L"one-year season starts in the same year");
+    Expect(SeasonStartYear(2026, 4) == 2024, L"four-year season starts on the 4-year grid");
+    Expect(SeasonStartYear(2024, 4) == 2024, L"four-year grid includes the start year");
+
+    QuoteSeries bars{};
+    bars.ok = true;
+    auto add = [&](int year, int month, int day, float close) {
+        Bar& b = bars.bars[bars.barCount++];
+        b.t = SeasonUnixUtc(year, month, day);
+        b.open = b.high = b.low = b.close = close;
+    };
+    add(2024, 1, 1, 100);
+    add(2024, 2, 29, 900);
+    add(2024, 3, 1, 104);
+    add(2024, 7, 1, 110);
+    add(2025, 1, 1, 120);
+    add(2025, 7, 1, 108);
+    add(2026, 1, 1, 130);
+    add(2026, 3, 1, 143);
+    SeasonView view{};
+    SeasonBuild(bars, 1, SeasonUnixUtc(2026, 3, 2), &view);
+    Expect(view.curveCount == 3 && view.curves[2].current && view.curves[2].startYear == 2026,
+           L"one-year overlay keeps the latest seasons");
+    Expect(view.curves[0].day[0] == view.curves[1].day[0] && view.curves[0].pct[0] == 0,
+           L"seasons share the same day index and start at zero");
+    Expect(view.curves[2].pct[view.curves[2].count - 1] > 9.0f,
+           L"season percent is measured from that season's first close");
+    Expect(view.hasNow && view.nowPct > 9.0f && view.rawHi >= view.nowPct && view.rawLo <= 0.0f,
+           L"season view keeps the current percent and the raw high and low");
+    Expect(view.curves[0].day[1] == view.curves[2].day[1] && view.rawHi < 11,
+           L"leap day is skipped without shifting March or distorting the scale");
+
+    SeasonBuild(bars, 4, SeasonUnixUtc(2026, 3, 2), &view);
+    Expect(view.curveCount == 1 && view.curves[0].startYear == 2024 && view.curves[0].current,
+           L"four-year overlay groups years on the same grid");
+    Expect(view.curves[0].day[view.curves[0].count - 1] > 365,
+           L"four-year day index continues into later years");
+
+    RECT client{0, 0, 800, 200};
+    int hours = PlotHours(client, 96, 100);
+    Expect(hours == 800 - 100 - SeasonPanelWidth(96), L"hourly chart leaves room for the season panel");
+    Expect(MinClientWidth(96, 100) >= 24 + 100 + SeasonPanelWidth(96),
+           L"minimum width includes the season panel");
+    Expect(SeasonPanelMinHeight(96) == 5 * SeasonTextHeight(96),
+           L"season panel minimum height is five text rows");
+    Expect(SeasonPanelWidth(96) > 5 * 20 + 3 * 4, L"season panel width fits five season names, margins, and percents");
+
+    QuoteSeries many{};
+    many.ok = true;
+    for (int year = 2004; year <= 2026; year++) {
+        Bar& a = many.bars[many.barCount++];
+        a.t = SeasonUnixUtc(year, 1, 2);
+        a.open = a.high = a.low = a.close = 100.0f + (float)(year - 2004);
+        Bar& b = many.bars[many.barCount++];
+        b.t = SeasonUnixUtc(year, 7, 1);
+        b.open = b.high = b.low = b.close = a.close + 5.0f;
+    }
+    SeasonBuild(many, 1, SeasonUnixUtc(2026, 8, 1), &view);
+    Expect(view.curveCount == 5 && view.curves[0].startYear == 2022 &&
+           view.curves[4].startYear == 2026 && view.curves[4].current,
+           L"overlay keeps the five newest seasons");
+    SeasonBuild(many, 1, SeasonUnixUtc(2026, 1, 1), &view);
+    Expect(!view.hasNow && view.curves[4].startYear == 2025 && !view.curves[4].current,
+           L"no future data or false current line before the first session");
+    SeasonBuild(many, 1, SeasonUnixUtc(2026, 1, 3), &view);
+    Expect(view.hasNow && view.nowPct == 0 && view.curves[4].count == 1,
+           L"first close starts a new season at zero");
+}
+
+static void TestMove() {
+    QuoteSeries btc{};
+    btc.ok = true;
+    btc.market = kMarketContinuous;
+    btc.lastPrice = 110;
+    btc.barCount = 3;
+    btc.bars[0] = {1000, 100, 100, 100, 100};
+    btc.bars[1] = {1000 + 86400, 100, 120, 90, 105};
+    btc.bars[2] = {1000 + 90000, 105, 112, 104, 110};
+    MoveView view{};
+    MoveBuild(btc, &view);
+    Expect(view.ok && view.hours24 && fabsf(view.ref - 100) < 0.01f && fabsf(view.pct - 10) < 0.01f,
+           L"24-hour move uses the price from one day earlier");
+    Expect(view.lo <= 90.0f && view.hi >= 120.0f, L"24-hour bar covers the day's range");
+    wcscpy_s(btc.marketId, L"CRYPTO");
+    btc.hasChange = true;
+    btc.changePct = 5;
+    btc.stale = true;
+    MoveBuild(btc, &view);
+    Expect(view.ok && fabsf(view.pct - 5) < 0.01f && fabsf(view.ref - 110 / 1.05f) < 0.01f,
+           L"crypto uses the quote's rolling return, even when refresh fails");
+
+    QuoteSeries stock{};
+    stock.ok = true;
+    stock.market = kMarketSession;
+    stock.lastPrice = 105;
+    stock.prevClose = 100;
+    stock.barCount = 2;
+    stock.bars[0] = {SeasonUnixUtc(2026, 3, 2) + 3600, 101, 103, 99, 102};
+    stock.bars[1] = {SeasonUnixUtc(2026, 3, 2) + 7200, 102, 106, 101, 105};
+    MoveBuild(stock, &view);
+    Expect(view.ok && !view.hours24 && fabsf(view.ref - 100) < 0.01f && fabsf(view.change - 5) < 0.01f,
+           L"daily move uses the previous close");
+    Expect(view.lo <= 99.0f && view.hi >= 106.0f, L"daily bar covers the session range");
+    Expect(view.lo <= 100.0f && view.hi >= 100.0f, L"daily bar includes the previous close");
+
+    QuoteSeries overnight{};
+    overnight.ok = true;
+    overnight.market = kMarketSession;
+    overnight.lastPrice = 66;
+    overnight.prevClose = 61;
+    overnight.barCount = 3;
+    overnight.bars[0] = {SeasonUnixUtc(2026, 3, 2) + 20 * 3600, 62, 63, 59, 62};
+    overnight.bars[1] = {SeasonUnixUtc(2026, 3, 3) + 1 * 3600, 65, 67, 64, 66};
+    overnight.bars[2] = {SeasonUnixUtc(2026, 3, 3) + 2 * 3600, 66, 66, 65, 66};
+    MoveBuild(overnight, &view);
+    Expect(view.ok && view.lo == 59 && view.hi == 67,
+           L"daily bar keeps after-hours that cross midnight UTC");
+    overnight.periods[0] = {overnight.bars[1].t, overnight.bars[2].t, kSessRegular};
+    overnight.periods[1] = {overnight.bars[2].t, overnight.bars[2].t + 3600, kSessPost};
+    overnight.periodCount = 2;
+    MoveBuild(overnight, &view);
+    Expect(view.ok && view.lo == 61 && view.hi == 67,
+           L"calendar joins post to regular but excludes a nearby previous session");
+}
+
+static bool HasPrompt(const RewardView& view, const wchar_t* expected) {
+    for (int i = 0; i < view.lineCount; ++i) {
+        wchar_t text[64]{};
+        const RewardLine& line = view.lines[i];
+        for (int s = 0; s < line.count; ++s) wcscat_s(text, line.spans[s].text);
+        if (!wcscmp(text, expected)) return true;
+    }
+    return false;
+}
+
+static void TestReward() {
+    RewardBook quiet{};
+    quiet.quotes[Stocks].ok = quiet.quotes[Gold].ok = true;
+    Expect(!RewardBuild(quiet).lineCount, L"missing data cannot imply quiet markets");
+    for (auto& q : quiet.quotes) q.ok = true;
+    RewardView view = RewardBuild(quiet);
+    Expect(view.lineCount == 1 && HasPrompt(view, L"Quiet tape"),
+           L"quiet tape stays one short line");
+    RewardBook partial = quiet;
+    partial.quotes[Gold].ok = false;
+    Expect(HasPrompt(RewardBuild(partial), L"Limited data"), L"quiet markets require full coverage");
+
+    RewardBook bid = quiet;
+    bid.quotes[Stocks].week = 2.9f;
+    bid.quotes[Tech].week = 2.0f;
+    bid.quotes[Europe].week = 3.1f;
+    bid.quotes[Bitcoin].week = 4.9f;
+    bid.quotes[Vix].week = -12;
+    bid.quotes[Gold].week = -2.4f;
+    view = RewardBuild(bid);
+    Expect(view.lineCount == 3 && HasPrompt(view, L"Risk bid") &&
+           HasPrompt(view, L"From Gold to Bitcoin") && HasPrompt(view, L"VIX falling"),
+           L"broad bid, rotation and volatility");
+    bool named = false, dotted = false;
+    for (int i = 0; i < view.lineCount; i++) {
+        for (int s = 0; s < view.lines[i].count; s++) {
+            if (wcschr(view.lines[i].spans[s].text, L'.')) dotted = true;
+            if (view.lines[i].spans[s].name) named = true;
+        }
+    }
+    Expect(named && !dotted, L"reward names are marked and lines have no period");
+
+    RewardBook sell = quiet;
+    sell.quotes[Bitcoin].week = -7;
+    Expect(HasPrompt(RewardBuild(sell), L"Bitcoin sold"), L"falling asset is not labeled leading");
+    sell.quotes[Stocks].day = -3;
+    sell.quotes[Vix].day = 14;
+    view = RewardBuild(sell);
+    Expect(HasPrompt(view, L"Stocks sold hard") && HasPrompt(view, L"VIX rising") &&
+           !HasPrompt(view, L"Rest quiet"), L"multiple shocks are compared to their own bands");
+    sell.quotes[Stocks].day = 0;
+    Expect(HasPrompt(RewardBuild(sell), L"VIX surging"), L"VIX shocks are not described as buying");
+    sell.quotes[Vix].day = 0;
+    sell.quotes[Stocks].week = -3;
+    sell.quotes[Tech].week = -1.5f;
+    view = RewardBuild(sell);
+    Expect(HasPrompt(view, L"Risk sold") && HasPrompt(view, L"Tech ahead of Stocks") &&
+           view.lines[2].spans[0].name && view.lines[2].spans[2].name,
+           L"relative strength in a falling market names both sides");
+
+    QuoteSeries daily{};
+    daily.ok = true;
+    daily.barCount = 8;
+    daily.lastPrice = 110;
+    for (int i = 0; i < 8; ++i) {
+        daily.bars[i].t = (10 + i) * 86400;
+        daily.bars[i].close = 100.0f + i;
+    }
+    RewardQuote crypto = RewardFromSeries(daily, Bitcoin, 10);
+    Expect(crypto.ok && fabsf(crypto.week - 10) < 0.01f &&
+           !RewardFromSeries(daily, Bitcoin, 9).ok, L"common baseline includes weekends and rejects missing dates");
+    daily.bars[0].close = 4.0f;
+    daily.prevClose = 4.05f;
+    daily.lastPrice = 4.10f;
+    daily.hasChange = true;
+    daily.changePct = 1.23f;
+    RewardQuote yield = RewardFromSeries(daily, Yields, 10);
+    Expect(yield.ok && fabsf(yield.week - 0.10f) < 0.001f && fabsf(yield.day - 0.05f) < 0.001f,
+           L"yield thresholds use percentage points, not percent returns");
 }
 
 int RunSelfTest() {
@@ -366,7 +726,11 @@ int RunSelfTest() {
     TestControls();
     TestSnap();
     TestSettings();
+    TestAutostart();
     TestTray();
     TestQuotes();
+    TestSeason();
+    TestMove();
+    TestReward();
     return gFails ? 1 : 0;
 }

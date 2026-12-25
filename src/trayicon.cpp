@@ -315,10 +315,11 @@ bool TrayUpdate(HWND hwnd, HICON icon, const wchar_t* tip) {
     return Shell_NotifyIconW(NIM_MODIFY, &nid) == TRUE;
 }
 
-void TrayShowMenu(HWND hwnd, bool visible, bool topmost) {
+void TrayShowMenu(HWND hwnd, bool visible, bool topmost, bool autostart) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_SHOWHIDE, visible ? L"Hide" : L"Show");
     AppendMenuW(menu, MF_STRING | (topmost ? MF_CHECKED : 0), IDM_TOPMOST, L"Always on top");
+    AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(menu, MF_STRING, IDM_RESETPOS, L"Reset position");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit");

@@ -2,6 +2,9 @@
 #include "common.h"
 #include "quotes.h"
 #include "sessions.h"
+#include "season.h"
+#include "move.h"
+#include "reward.h"
 
 enum HudButton {
     BTN_NONE = 0,
@@ -41,13 +44,17 @@ struct RenderState {
     int snapGuide;
     LabelHit labels[kMaxInstruments];
     int labelCount;
-    BlockHit blocks[kMaxPeriods];
-    int blockCount;
+    std::vector<SessionBlock> sessions;
+    std::vector<BlockHit> blocks;
+    std::vector<POINT> points;
     int hoverHits[kMaxHoverHits];
     int hoverHitCount;
     int hoverX, hoverY;
     RECT addRc;
     RECT plotRc;
+    RECT seasonSymbolRc;
+    RECT seasonYearsRc;
+    RECT moveSymbolRc;
     int labelColW;
     int labelH;
     int labelBoldH;
@@ -58,6 +65,14 @@ struct ChartModel {
     const COLORREF* colors;
     const wchar_t* primary;
     int64_t now;
+    const QuoteSeries* season;
+    const SeasonView* seasonView;
+    const wchar_t* seasonSymbol;
+    const wchar_t* moveSymbol;
+    int seasonYears;
+    bool seasonLoading;
+    const RewardView* reward;
+    bool rewardLoading;
 };
 
 void RenderInit(RenderState* rs, UINT dpi);
@@ -67,6 +82,8 @@ RECT ButtonClusterRect(int clientW, int clientH, UINT dpi);
 RECT ButtonBackgroundRect(RECT cell, UINT dpi);
 HudButton HitButton(const RenderState& rs, int clientW, int clientH, int x, int y);
 int HitLabel(const RenderState& rs, int x, int y);
+int HitSeason(const RenderState& rs, int x, int y);
+int HitMove(const RenderState& rs, int x, int y);
 int HitBlocks(const RenderState& rs, int x, int y, int* out, int maxOut);
 int HeadingHeight(UINT dpi);
 int MinClientWidth(UINT dpi, int labelColW);

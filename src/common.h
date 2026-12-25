@@ -47,6 +47,8 @@ static const wchar_t kAddClass[] = L"StockMonitorAdd";
 static const wchar_t kMutexName[] = L"Local\\stock-monitor.single";
 static const UINT kTrayMsg = WM_APP + 1;
 static const UINT kFetchMsg = WM_APP + 2;
+static const UINT kSeasonMsg = WM_APP + 3;
+static const UINT kRewardMsg = WM_APP + 4;
 static const UINT kTimerRefresh = 1;
 static const UINT kTimerSave = 2;
 static const UINT kTimerLongPress = 4;
@@ -55,6 +57,7 @@ static const int kMaxHoverHits = 16;
 enum {
     IDM_SHOWHIDE = 1001,
     IDM_TOPMOST,
+    IDM_AUTOSTART,
     IDM_RESETPOS,
     IDM_QUIT
 };

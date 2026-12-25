@@ -1,4 +1,7 @@
 #include "quotes.h"
+#include <algorithm>
+#include <memory>
+#include <new>
 #include <utility>
 #include <winhttp.h>
 
@@ -28,7 +31,9 @@ bool QuoteCache::Merge(const QuoteCache& fetched) {
         int k = 0;
         while (k < fetched.count && _wcsicmp(series[i].symbol, fetched.series[k].symbol)) ++k;
         if (k == fetched.count) covered = false;
-        else if (fetched.series[k].partial) QuotesMergeRecent(&series[i], &fetched.series[k]);
+        else if (fetched.series[k].partial) {
+            if (!QuotesMergeRecent(&series[i], &fetched.series[k])) covered = false;
+        }
         else QuotesCopyKeepOld(&series[i], &fetched.series[k]);
     }
     return covered;
@@ -144,16 +149,28 @@ static const char* MatchBrace(const char* p, char open, char close) {
 }
 
 static void AddPeriod(QuoteSeries* out, int64_t start, int64_t end, SessionKind kind) {
-    if (out->periodCount >= kMaxPeriods) return;
-    if (end <= start) return;
-    for (int i = 0; i < out->periodCount; i++) {
-        if (out->periods[i].start == start && out->periods[i].end == end && out->periods[i].kind == kind)
+    if (start <= 0 || end <= start) return;
+    Period* first = out->periods;
+    Period* last = first + out->periodCount;
+    Period* at = std::lower_bound(first, last, start,
+        [](const Period& p, int64_t t) { return p.start < t; });
+    while (at != last && at->start == start) {
+        if (at->kind == kind) {
+            at->end = end;
             return;
+        }
+        ++at;
     }
-    Period& p = out->periods[out->periodCount++];
-    p.start = start;
-    p.end = end;
-    p.kind = kind;
+    // Keep the newest schedules even when the HUD has run for months.
+    if (out->periodCount == kMaxPeriods) {
+        if (at == first) return;
+        std::move(first + 1, at, first);
+        --at;
+    } else {
+        std::move_backward(at, last, last + 1);
+        ++out->periodCount;
+    }
+    *at = {start, end, kind};
 }
 
 static void ParsePeriodObject(const char* obj, const char* end, QuoteSeries* out, SessionKind kind) {
@@ -346,30 +363,30 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
         return false;
     }
 
-    int64_t* stamps = (int64_t*)malloc(sizeof(int64_t) * kMaxBars);
-    float* closes = (float*)malloc(sizeof(float) * kMaxBars);
-    float* highs = (float*)malloc(sizeof(float) * kMaxBars);
-    float* lows = (float*)malloc(sizeof(float) * kMaxBars);
-    float* opens = (float*)malloc(sizeof(float) * kMaxBars);
-    if (!stamps || !closes || !highs || !lows || !opens) {
-        free(stamps); free(closes); free(highs); free(lows); free(opens);
+    // Yahoo supplies parallel arrays. Keep the scratch space off the worker
+    // stack and release it together on every parse failure.
+    struct ChartArrays {
+        int64_t stamps[kMaxBars];
+        float closes[kMaxBars], highs[kMaxBars], lows[kMaxBars], opens[kMaxBars];
+    };
+    std::unique_ptr<ChartArrays> arrays(new (std::nothrow) ChartArrays);
+    if (!arrays) {
         wcsncpy_s(out->error, L"out of memory", _TRUNCATE);
         return false;
     }
+    auto& [stamps, closes, highs, lows, opens] = *arrays;
     int ns = ParseArray(ts, stamps, kMaxBars, int64_t{0}, ParseI64);
     int nc = ParseArray(closeK, closes, kMaxBars, NAN, ParseF64);
     int nh = highK ? ParseArray(highK, highs, kMaxBars, NAN, ParseF64) : 0;
     int nl = lowK ? ParseArray(lowK, lows, kMaxBars, NAN, ParseF64) : 0;
     int no = openK ? ParseArray(openK, opens, kMaxBars, NAN, ParseF64) : 0;
-    if (ns != nc) {
-        free(stamps); free(closes); free(highs); free(lows); free(opens);
+    if (ns != nc || (highK && nh != ns) || (lowK && nl != ns) || (openK && no != ns)) {
         wcsncpy_s(out->error, L"mismatched bars", _TRUNCATE);
         return false;
     }
     for (int i = 0; i < ns; i++) {
         if (stamps[i] <= 0 || !_finite(closes[i])) continue;
         if (out->barCount && stamps[i] < out->bars[out->barCount - 1].t) {
-            free(stamps); free(closes); free(highs); free(lows); free(opens);
             wcsncpy_s(out->error, L"unordered bars", _TRUNCATE);
             return false;
         }
@@ -382,38 +399,54 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
         if (b.high < b.close) b.high = b.close;
         if (b.low > b.close) b.low = b.close;
     }
-    free(stamps); free(closes); free(highs); free(lows); free(opens);
     if (out->barCount == 0) {
         wcsncpy_s(out->error, L"empty", _TRUNCATE);
         return false;
     }
 
     const char* px = FindKey(json, "regularMarketPrice");
+    const char* stamp = FindKey(json, "regularMarketTime");
     const char* prev = FindKey(json, "previousClose");
     const char* chg = FindKey(json, "regularMarketChangePercent");
     double v = 0;
-    if (px && ParseF64(px, &v, nullptr)) out->lastPrice = (float)v;
-    else out->lastPrice = out->bars[out->barCount - 1].close;
+    const Bar& latest = out->bars[out->barCount - 1];
+    if (px && ParseF64(px, &v, nullptr)) {
+        out->lastPrice = (float)v;
+        if (stamp) ParseI64(stamp, &out->priceTime, nullptr);
+    } else out->lastPrice = latest.close;
+    if (out->priceTime <= 0) out->priceTime = latest.t;
     if (prev && ParseF64(prev, &v, nullptr)) out->prevClose = (float)v;
-    if (chg && ParseF64(chg, &v, nullptr)) {
-        out->changePct = (float)v;
-        out->hasChange = true;
-    } else if (out->prevClose > 0 && _finite(out->lastPrice)) {
-        out->changePct = (out->lastPrice - out->prevClose) / out->prevClose * 100.0f;
-        out->hasChange = _finite(out->changePct) != 0;
-    }
 
     ClassifyMarket(out, type, tz, hasPrePost);
     ApplyExchangeName(out, exchange);
+    bool extended = false;
     if (out->market == kMarketSession) {
         const char* tp = FindKey(json, "tradingPeriods");
         if (tp && *tp == '{') ParseTradingPeriodsObject(tp, out);
         else if (tp && *tp == '[') ParseTradingPeriodsArray(tp, out);
         ParseCurrentPeriod(json, out);
-        if (out->periodCount == 0) {
-            out->market = kMarketContinuous;
-            out->periodCount = 0;
+        // The regular quote can be hours older than the chart's last print.
+        // Before the open, that regular quote is the previous close.
+        if (hasPrePost && latest.t > out->priceTime) {
+            for (int i = out->periodCount - 1; i >= 0; --i) {
+                const Period& p = out->periods[i];
+                if (latest.t < p.start || latest.t >= p.end) continue;
+                if (p.kind == kSessRegular) break;
+                if (p.kind == kSessPre) out->prevClose = out->lastPrice;
+                out->lastPrice = latest.close;
+                out->priceTime = latest.t;
+                extended = true;
+                break;
+            }
         }
+    }
+    if (!extended && chg && ParseF64(chg, &v, nullptr)) {
+        out->changePct = (float)v;
+        out->hasChange = true;
+    } else if (out->prevClose > 0 && _wcsicmp(out->marketId, L"CRYPTO")) {
+        // Crypto's calendar close is not a 24-hour reference.
+        out->changePct = (out->lastPrice - out->prevClose) / out->prevClose * 100.0f;
+        out->hasChange = _finite(out->changePct) != 0;
     }
     out->ok = true;
     out->stale = false;
@@ -423,7 +456,7 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
 
 static bool HttpGet(const wchar_t* host, const wchar_t* path, char** body) {
     *body = nullptr;
-    HINTERNET ses = WinHttpOpen(L"Mozilla/5.0 stock-monitor",
+    HINTERNET ses = WinHttpOpen(L"stock-monitor/1.2.0",
                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;
@@ -519,32 +552,48 @@ static int HistoryRank(const wchar_t* range) {
 }
 
 bool QuotesNeedsHistory(const QuoteSeries& series, int hours, int64_t now) {
-    if (!series.ok || series.barCount < 1 || hours < 1) return true;
+    if (!series.ok || series.historyGap || series.barCount < 1 || hours < 1) return true;
     if (now - series.bars[0].t >= (int64_t)hours * 3600) return false;
     return HistoryRank(series.historyRange) < HistoryRank(QuotesHistoryRange(hours));
 }
 
-bool QuotesFetchOne(const wchar_t* symbol, const wchar_t* range, QuoteSeries* out) {
+static bool FetchChart(const wchar_t* symbol, const wchar_t* path, QuoteSeries* out) {
+    // Callers may pass out->symbol, which the parser clears along with the old bars.
     wchar_t keep[kSymbolCap];
-    wcsncpy_s(keep, symbol ? symbol : L"", _TRUNCATE);
-    *out = {};
-    wcsncpy_s(out->symbol, keep, _TRUNCATE);
-    wchar_t enc[3 * kSymbolCap + 1], path[256];
-    UrlEncodeSymbol(keep, enc, _countof(enc));
-    _snwprintf_s(path, _TRUNCATE,
-                 L"/v8/finance/chart/%s?interval=60m&range=%s&includePrePost=true",
-                 enc, range && range[0] ? range : L"3mo");
+    wcsncpy_s(keep, symbol, _TRUNCATE);
     char* body = nullptr;
     if (!HttpGet(L"query1.finance.yahoo.com", path, &body) &&
         !HttpGet(L"query2.finance.yahoo.com", path, &body)) {
+        *out = {};
+        wcscpy_s(out->symbol, keep);
         wcsncpy_s(out->error, L"fetch failed", _TRUNCATE);
         return false;
     }
     bool ok = QuotesParseChart(body, keep, out);
     free(body);
+    return ok;
+}
+
+bool QuotesFetchOne(const wchar_t* symbol, const wchar_t* range, QuoteSeries* out) {
+    wchar_t enc[3 * kSymbolCap + 1], path[256];
+    UrlEncodeSymbol(symbol, enc, _countof(enc));
+    _snwprintf_s(path, _TRUNCATE,
+                 L"/v8/finance/chart/%s?interval=60m&range=%s&includePrePost=true",
+                 enc, range && range[0] ? range : L"3mo");
+    bool ok = FetchChart(symbol, path, out);
     if (ok && range && !_wcsicmp(range, L"1d")) out->partial = true;
     else if (ok) wcsncpy_s(out->historyRange, range && range[0] ? range : L"3mo", _TRUNCATE);
     return ok;
+}
+
+bool QuotesFetchDaily(const wchar_t* symbol, int64_t from, int64_t to, QuoteSeries* out) {
+    if (to <= from) to = from + 86400;
+    wchar_t enc[3 * kSymbolCap + 1], path[320];
+    UrlEncodeSymbol(symbol, enc, _countof(enc));
+    _snwprintf_s(path, _TRUNCATE,
+                 L"/v8/finance/chart/%s?interval=1d&period1=%lld&period2=%lld",
+                 enc, (long long)from, (long long)to);
+    return FetchChart(symbol, path, out);
 }
 
 void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched) {
@@ -562,11 +611,16 @@ void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched) {
 }
 
 static void CopyQuoteMeta(QuoteSeries* dst, const QuoteSeries* src) {
-    dst->market = src->market;
-    wcsncpy_s(dst->marketId, src->marketId, _TRUNCATE);
-    wcsncpy_s(dst->marketName, src->marketName, _TRUNCATE);
+    if (src->market != kMarketUnknown && _wcsicmp(src->marketId, L"MKT")) {
+        dst->market = src->market;
+        wcsncpy_s(dst->marketId, src->marketId, _TRUNCATE);
+        wcsncpy_s(dst->marketName, src->marketName, _TRUNCATE);
+    }
     dst->lastPrice = src->lastPrice;
-    dst->prevClose = src->prevClose;
+    if (src->prevClose > 0 || src->priceTime / 86400 != dst->priceTime / 86400)
+        dst->prevClose = src->prevClose;
+    dst->priceTime = src->priceTime;
+    dst->refreshedAt = src->refreshedAt;
     dst->changePct = src->changePct;
     dst->hasChange = src->hasChange;
     dst->ok = true;
@@ -586,28 +640,26 @@ bool QuotesMergeRecent(QuoteSeries* dst, const QuoteSeries* fetched) {
         return true;
     }
 
-    const int64_t prevNewest = dst->bars[dst->barCount - 1].t;
-    CopyQuoteMeta(dst, fetched);
-    for (int i = 0; i < fetched->barCount; i++) {
-        const Bar& bar = fetched->bars[i];
-        int at = dst->barCount;
-        while (at > 0 && dst->bars[at - 1].t > bar.t) --at;
-        if (at > 0 && dst->bars[at - 1].t == bar.t) {
-            dst->bars[at - 1] = bar;
-            continue;
-        }
-        if (dst->barCount >= kMaxBars) {
-            memmove(dst->bars, dst->bars + 1, sizeof(Bar) * (kMaxBars - 1));
-            dst->barCount = kMaxBars - 1;
-            if (at > 0) --at;
-        }
-        memmove(dst->bars + at + 1, dst->bars + at, sizeof(Bar) * (dst->barCount - at));
-        dst->bars[at] = bar;
-        dst->barCount++;
+    const int64_t newest = dst->bars[dst->barCount - 1].t;
+    if (!fetched->barCount || fetched->bars[fetched->barCount - 1].t < newest ||
+        (fetched->priceTime && fetched->priceTime < dst->priceTime)) return true;
+    // A freshly polled closed market can reopen hours after the last print.
+    // A real outage must be repaired before appending, even if that repair fails.
+    if (fetched->bars[0].t > std::max(newest, dst->refreshedAt) + 3600) {
+        dst->historyGap = true;
+        return false;
     }
+    // Yahoo moves the provisional last timestamp on each poll. Replace the
+    // overlapping slice as a unit so minute samples don't displace hourly bars.
+    int prefix = dst->barCount;
+    while (prefix && dst->bars[prefix - 1].t >= fetched->bars[0].t) --prefix;
+    const int drop = std::max(0, prefix + fetched->barCount - kMaxBars);
+    prefix -= drop;
+    if (drop) memmove(dst->bars, dst->bars + drop, sizeof(Bar) * prefix);
+    memcpy(dst->bars + prefix, fetched->bars, sizeof(Bar) * fetched->barCount);
+    dst->barCount = prefix + fetched->barCount;
+    CopyQuoteMeta(dst, fetched);
     for (int i = 0; i < fetched->periodCount; i++)
         AddPeriod(dst, fetched->periods[i].start, fetched->periods[i].end, fetched->periods[i].kind);
-
-    // A short response that starts after the stored history left a hole.
-    return fetched->bars[0].t <= prevNewest + 3600;
+    return true;
 }

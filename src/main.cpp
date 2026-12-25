@@ -3,6 +3,8 @@
 #include "quotes.h"
 #include "refresh.h"
 #include "render.h"
+#include "reward.h"
+#include "season.h"
 #include "snap.h"
 #include "symbols.h"
 #include "trayicon.h"
@@ -11,6 +13,18 @@
 int RunSelfTest();
 #endif
 
+struct PressTarget {
+    HudButton button = BTN_NONE;
+    int label = -1;
+    int season = 0;
+    bool move = false;
+
+    bool Matches(const PressTarget& other) const {
+        return button == other.button && label == other.label &&
+               season == other.season && move == other.move;
+    }
+};
+
 struct App {
     HWND hwnd;
     HWND addWnd;
@@ -18,10 +32,15 @@ struct App {
     HWND addSwatch;
     COLORREF addColor;
     int editIndex;
-    int pressLabel;
-    bool pressLong;
+    PressTarget press;
     Config cfg;
     QuoteCache cache;
+    QuoteSeries seasonSeries;
+    SeasonView seasonView;
+    int64_t seasonFetched;
+    int64_t seasonBuiltDay;
+    int64_t rewardFetched;
+    RewardView rewardView;
     RenderState render;
     HICON trayIcon;
     UINT dpi;
@@ -39,6 +58,8 @@ struct App {
 
 static App g;
 static QuoteRefresh gRefresh;
+static SeasonRefresh gSeasonRefresh;
+static RewardRefresh gRewardRefresh;
 
 static int64_t UnixNow() {
     FILETIME ft;
@@ -147,8 +168,59 @@ static int VisibleHours() {
     return PlotHours(cr, g.dpi, g.render.labelColW);
 }
 
-static void StartRefresh() {
-    if (g.hwnd) gRefresh.Start(g.hwnd, g.cache, VisibleHours(), UnixNow());
+static void StartRefresh(bool historyOnly = false) {
+    if (g.hwnd) gRefresh.Start(g.hwnd, g.cache, VisibleHours(), UnixNow(), historyOnly);
+}
+
+static const wchar_t* SeasonSymbol() {
+    return g.cfg.PanelSymbol(g.cfg.seasonSymbol);
+}
+
+static void EnsureReward() {
+    if (!g.cfg.count || gRewardRefresh.Busy()) return;
+    const int64_t now = UnixNow();
+    if (RefreshDue(now, g.rewardFetched, g.rewardView.lineCount > 0, 3600))
+        gRewardRefresh.Start(g.hwnd, now);
+}
+
+static void RebuildSeason(int64_t now) {
+    SeasonBuild(g.seasonSeries, g.cfg.seasonYears, now, &g.seasonView);
+    g.seasonBuiltDay = now / 86400;
+}
+
+static void EnsureSeason() {
+    const wchar_t* symbol = SeasonSymbol();
+    if (!symbol[0]) {
+        g.seasonSeries.symbol[0] = 0;
+        g.seasonFetched = 0;
+        return;
+    }
+    const int64_t now = UnixNow();
+    // Reclassify last year's curve at UTC rollover, even if the feed is offline.
+    if (g.seasonSeries.ok && g.seasonBuiltDay != now / 86400) {
+        RebuildSeason(now);
+        InvalidateRect(g.hwnd, NULL, FALSE);
+    }
+    if (gSeasonRefresh.Busy()) return;
+    const bool good = g.seasonSeries.ok && !g.seasonSeries.stale;
+    if (_wcsicmp(g.seasonSeries.symbol, symbol) || RefreshDue(now, g.seasonFetched, good, 6 * 3600))
+        gSeasonRefresh.Start(g.hwnd, symbol, now);
+}
+
+static void CyclePanelSymbol(wchar_t* selected) {
+    if (g.cfg.count < 1) return;
+    const int at = g.cfg.FindSymbol(g.cfg.PanelSymbol(selected));
+    wcscpy_s(selected, kSymbolCap, g.cfg.symbols[(at + 1) % g.cfg.count]);
+    ConfigSave(&g.cfg);
+    EnsureSeason();
+    InvalidateRect(g.hwnd, NULL, FALSE);
+}
+
+static void ToggleSeasonYears() {
+    g.cfg.seasonYears = g.cfg.seasonYears == 4 ? 1 : 4;
+    RebuildSeason(UnixNow());
+    ConfigSave(&g.cfg);
+    InvalidateRect(g.hwnd, NULL, FALSE);
 }
 
 static void SyncMinSize();
@@ -160,7 +232,9 @@ static void WatchlistChanged(bool fetch) {
     RefreshTray();
     SyncMinSize();
     InvalidateRect(g.hwnd, NULL, FALSE);
-    if (fetch) StartRefresh();
+    if (fetch) StartRefresh(true);
+    EnsureSeason();
+    EnsureReward();
 }
 
 static void RaiseHud() {
@@ -247,8 +321,7 @@ static void CommitAdd() {
             if (i != edit && !_wcsicmp(g.cfg.symbols[i], norm)) return;
         }
         needsFetch = _wcsicmp(g.cfg.symbols[edit], norm) != 0;
-        if (g.cfg.primary[0] && !_wcsicmp(g.cfg.primary, g.cfg.symbols[edit]))
-            wcsncpy_s(g.cfg.primary, norm, _TRUNCATE);
+        g.cfg.RetargetSymbol(edit, norm);
         wcsncpy_s(g.cfg.symbols[edit], norm, _TRUNCATE);
         g.cfg.colors[edit] = color;
     } else {
@@ -321,9 +394,15 @@ static void OpenInstrumentEditor(int index) {
     int w = DpiScale(210, g.dpi);
     int h = DpiScale(28, g.dpi);
     int sw = DpiScale(20, g.dpi);
-    int x = wr.left;
-    int y = wr.top - h - 4;
-    if (y < 0) y = wr.bottom + 4;
+    int x = wr.left, y = wr.top - h - 4;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        const RECT& work = mi.rcWork;
+        if (y < work.top) y = wr.bottom + 4;
+        x = ClampInt(x, work.left, work.right - w);
+        y = ClampInt(y, work.top, work.bottom - h);
+    }
     g.addWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kAddClass,
                                index >= 0 ? L"Edit" : L"Add",
                                WS_POPUP | WS_BORDER, x, y, w, h,
@@ -355,6 +434,7 @@ static void TogglePrimary(int index) {
         wcsncpy_s(g.cfg.primary, g.cfg.symbols[index], _TRUNCATE);
     ConfigSave(&g.cfg);
     RefreshTray();
+    EnsureSeason();
     InvalidateRect(g.hwnd, NULL, FALSE);
 }
 
@@ -362,8 +442,7 @@ static void RemoveInstrument(int index) {
     if (index < 0 || index >= g.cfg.count) return;
     if (g.editIndex == index) CloseAdd();
     else if (g.editIndex > index) --g.editIndex;
-    if (g.cfg.primary[0] && !_wcsicmp(g.cfg.primary, g.cfg.symbols[index]))
-        g.cfg.primary[0] = 0;
+    g.cfg.RetargetSymbol(index, L"");
     for (int i = index; i < g.cfg.count - 1; i++) {
         wcscpy_s(g.cfg.symbols[i], g.cfg.symbols[i + 1]);
         g.cfg.colors[i] = g.cfg.colors[i + 1];
@@ -381,6 +460,8 @@ static LRESULT HitTest(HWND hwnd, int x, int y) {
     GetClientRect(hwnd, &cr);
     if (HitButton(g.render, cr.right, cr.bottom, pt.x, pt.y) != BTN_NONE) return HTCLIENT;
     if (HitLabel(g.render, pt.x, pt.y) >= 0) return HTCLIENT;
+    if (HitSeason(g.render, pt.x, pt.y)) return HTCLIENT;
+    if (HitMove(g.render, pt.x, pt.y)) return HTCLIENT;
     int border = DpiScale(6, g.dpi);
     bool left = x < wr.left + border;
     bool right = x >= wr.right - border;
@@ -404,17 +485,18 @@ static void SyncMinSize() {
     if (nextH < 1) nextH = 1;
     g.minW = nextW;
     g.minH = nextH;
-    if (!g.hwnd) return;
+    if (!g.hwnd || IsIconic(g.hwnd) || IsZoomed(g.hwnd)) return;
     RECT cr;
     GetClientRect(g.hwnd, &cr);
     if (cr.right >= g.minW && cr.bottom >= g.minH) return;
     RECT wr;
     GetWindowRect(g.hwnd, &wr);
-    int w = wr.right - wr.left;
-    int h = wr.bottom - wr.top;
-    if (cr.right < g.minW) w += g.minW - cr.right;
-    if (cr.bottom < g.minH) h += g.minH - cr.bottom;
-    SetWindowPos(g.hwnd, NULL, wr.left, wr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (cr.right < g.minW) wr.right += g.minW - cr.right;
+    if (cr.bottom < g.minH) wr.bottom += g.minH - cr.bottom;
+    ConfigClampRect(&wr);
+    SetWindowPos(g.hwnd, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    SaveSoon();
 }
 
 static void Paint(HWND hwnd) {
@@ -427,9 +509,33 @@ static void Paint(HWND hwnd) {
     model.colors = g.cfg.colors;
     model.primary = g.cfg.primary;
     model.now = UnixNow();
+    const wchar_t* seasonSymbol = SeasonSymbol();
+    if (seasonSymbol[0] && !_wcsicmp(g.seasonSeries.symbol, seasonSymbol)) {
+        model.season = &g.seasonSeries;
+        model.seasonView = &g.seasonView;
+    }
+    model.seasonSymbol = seasonSymbol;
+    model.seasonYears = g.cfg.seasonYears == 4 ? 4 : 1;
+    model.seasonLoading = gSeasonRefresh.Busy();
+    model.moveSymbol = g.cfg.PanelSymbol(g.cfg.moveSymbol);
+    model.reward = &g.rewardView;
+    model.rewardLoading = gRewardRefresh.Busy();
     if (hdc && g.render.dpi) RenderPaint(g.render, hdc, cr, model);
     EndPaint(hwnd, &ps);
     SyncMinSize();
+}
+
+static PressTarget TargetAt(HWND hwnd, int x, int y) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    PressTarget target;
+    target.button = HitButton(g.render, cr.right, cr.bottom, x, y);
+    if (target.button == BTN_NONE) {
+        target.label = HitLabel(g.render, x, y);
+        target.season = HitSeason(g.render, x, y);
+        target.move = HitMove(g.render, x, y) != 0;
+    }
+    return target;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -467,7 +573,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_DPICHANGED: {
         g.dpi = HIWORD(wParam);
+        if (g.addEdit) SendMessageW(g.addEdit, WM_SETFONT, 0, FALSE);
         RenderSetDpi(&g.render, g.dpi);
+        if (g.addEdit) SendMessageW(g.addEdit, WM_SETFONT, (WPARAM)g.render.fontName, TRUE);
         g.minW = MinClientWidth(g.dpi, g.render.labelColW);
         g.minH = MinClientHeight(g.render, &g.cache, g.cfg.primary);
         RECT* rec = (RECT*)lParam;
@@ -515,26 +623,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         CaptureRect();
         SaveSoon();
         InvalidateRect(hwnd, NULL, FALSE);
-        StartRefresh();
+        StartRefresh(true);
         return 0;
     case WM_TIMER:
-        if (wParam == kTimerRefresh) StartRefresh();
+        if (wParam == kTimerRefresh) {
+            StartRefresh();
+            EnsureSeason();
+            EnsureReward();
+        }
         else if (wParam == kTimerSave) {
             KillTimer(hwnd, kTimerSave);
             CaptureRect();
             ConfigSave(&g.cfg);
         } else if (wParam == kTimerLongPress) {
             KillTimer(hwnd, kTimerLongPress);
-            if (g.pressLabel >= 0) {
-                g.pressLong = true;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                OpenInstrumentEditor(g.pressLabel);
+            if (g.press.label >= 0 && GetCapture() == hwnd) {
+                const int label = g.press.label;
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                ReleaseCapture();
+                if (TargetAt(hwnd, pt.x, pt.y).label == label) OpenInstrumentEditor(label);
             }
         }
         return 0;
     case kFetchMsg:
         if (gRefresh.Apply(hwnd, g.cache, VisibleHours(), UnixNow())) {
             RefreshTray();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case kSeasonMsg:
+        if (gSeasonRefresh.Apply(g.seasonSeries, SeasonSymbol())) {
+            g.seasonFetched = UnixNow();
+            RebuildSeason(g.seasonFetched);
+        } else EnsureSeason(); // selection changed while the request was in flight
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case kRewardMsg:
+        if (gRewardRefresh.Apply(g.rewardView)) {
+            g.rewardFetched = UnixNow();
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -594,37 +722,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         break;
+    case WM_CANCELMODE:
+    case WM_CAPTURECHANGED:
+        KillTimer(hwnd, kTimerLongPress);
+        g.press = {};
+        break;
     case WM_LBUTTONDOWN: {
-        RECT cr; GetClientRect(hwnd, &cr);
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        if (HitButton(g.render, cr.right, cr.bottom, x, y) != BTN_NONE) return 0;
-        int lab = HitLabel(g.render, x, y);
-        if (lab >= 0) {
-            g.pressLabel = lab;
-            g.pressLong = false;
+        g.press = TargetAt(hwnd, x, y);
+        if (g.press.button != BTN_NONE || g.press.season || g.press.move || g.press.label >= 0) {
             SetCapture(hwnd);
-            SetTimer(hwnd, kTimerLongPress, 500, NULL);
+            if (g.press.label >= 0) SetTimer(hwnd, kTimerLongPress, 500, NULL);
             return 0;
         }
-        if (HitButton(g.render, cr.right, cr.bottom, x, y) == BTN_NONE) {
-            POINT sp{};
-            GetCursorPos(&sp);
-            ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(sp.x, sp.y));
-        }
+        POINT sp{};
+        GetCursorPos(&sp);
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(sp.x, sp.y));
         return 0;
     }
     case WM_LBUTTONUP: {
-        RECT cr; GetClientRect(hwnd, &cr);
-        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        KillTimer(hwnd, kTimerLongPress);
-        if (GetCapture() == hwnd) ReleaseCapture();
-        if (g.pressLong) {
-            g.pressLong = false;
-            g.pressLabel = -1;
-            return 0;
-        }
-        HudButton b = HitButton(g.render, cr.right, cr.bottom, x, y);
+        if (GetCapture() != hwnd) return 0;
+        const PressTarget pressed = g.press;
+        ReleaseCapture(); // WM_CAPTURECHANGED clears the timer and press state
+        if (!pressed.Matches(TargetAt(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)))) return 0;
+        HudButton b = pressed.button;
         if (b == BTN_SNAP) ToggleSnap();
         else if (b == BTN_PIN) ToggleTopmost();
         else if (b == BTN_MIN) ShowWindow(hwnd, SW_MINIMIZE);
@@ -633,11 +754,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g.addWnd) CloseAdd();
             else OpenAdd();
         }
-        else {
-            int lab = HitLabel(g.render, x, y);
-            if (lab >= 0) TogglePrimary(lab);
-        }
-        g.pressLabel = -1;
+        else if (pressed.move) CyclePanelSymbol(g.cfg.moveSymbol);
+        else if (pressed.season == 1) CyclePanelSymbol(g.cfg.seasonSymbol);
+        else if (pressed.season == 2) ToggleSeasonYears();
+        else if (pressed.label >= 0) TogglePrimary(pressed.label);
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -653,7 +773,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case kTrayMsg:
         if (lParam == WM_LBUTTONUP) RaiseHud();
         else if (lParam == WM_RBUTTONUP)
-            TrayShowMenu(hwnd, IsWindowVisible(hwnd) != FALSE, g.cfg.topmost);
+            TrayShowMenu(hwnd, IsWindowVisible(hwnd) != FALSE, g.cfg.topmost, AutostartIsEnabled());
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -662,12 +782,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             else RaiseHud();
             break;
         case IDM_TOPMOST: ToggleTopmost(); break;
+        case IDM_AUTOSTART: AutostartSet(!AutostartIsEnabled()); break;
         case IDM_RESETPOS: ResetPosition(); break;
         case IDM_QUIT: DestroyWindow(hwnd); break;
         }
         return 0;
     case WM_DESTROY:
         gRefresh.Stop();
+        gSeasonRefresh.Stop();
+        gRewardRefresh.Stop();
         KillTimer(hwnd, kTimerRefresh);
         CloseAdd();
         CaptureRect();
@@ -745,7 +868,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     sc.lpszClassName = L"StockMonitorSwatch";
     RegisterClassExW(&sc);
     g.editIndex = -1;
-    g.pressLabel = -1;
 
     RECT r;
     if (g.cfg.hasPos) {
@@ -774,14 +896,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.minH = MinClientHeight(g.render, &g.cache, g.cfg.primary);
     if (!g.cfg.hasPos) {
         ConfigDefaultRect(&r, g.dpi);
-        SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
         GetWindowRect(g.hwnd, &r);
-        int h = r.bottom - r.top;
-        if (h < g.minH) h = g.minH;
-        SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, h,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!g.cfg.seasonPlaced) r.right += SeasonPanelWidth(g.dpi);
+    }
+    if (r.bottom - r.top < g.minH) r.bottom = r.top + g.minH;
+    if (r.right - r.left < g.minW) r.right = r.left + g.minW;
+    ConfigClampRect(&r);
+    SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!g.cfg.seasonPlaced) {
+        g.cfg.seasonPlaced = true;
+        CaptureRect();
+        ConfigSave(&g.cfg);
     }
 
     g.render.topmost = g.cfg.topmost;
@@ -801,6 +928,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CaptureRect();
     RefreshTray();
     StartRefresh();
+    EnsureSeason();
+    EnsureReward();
     ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
     if (!SetTimer(g.hwnd, kTimerRefresh, kRefreshMs, NULL)) {
         DestroyWindow(g.hwnd);

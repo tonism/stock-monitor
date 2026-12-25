@@ -1,7 +1,11 @@
 #include "config.h"
+#include "season.h"
 #include "symbols.h"
 #include <shlobj.h>
 #include <limits.h>
+
+static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t kRunValue[] = L"stock-monitor";
 
 int ConfigDefaultHeight(UINT dpi) {
     return DpiScale(228, dpi);
@@ -47,7 +51,7 @@ static void ConfigResolveIniPath(Config* c) {
 }
 
 void ConfigDefaultRect(RECT* out, UINT dpi) {
-    int w = DpiScale(560, dpi);
+    int w = DpiScale(560, dpi) + SeasonPanelWidth(dpi);
     int h = ConfigDefaultHeight(dpi);
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -85,6 +89,26 @@ static int IniInt(const wchar_t* path, const wchar_t* sec, const wchar_t* key, i
     return GetPrivateProfileIntW(sec, key, def, path);
 }
 
+int Config::FindSymbol(const wchar_t* symbol) const {
+    for (int i = 0; i < count; ++i)
+        if (!_wcsicmp(symbols[i], symbol)) return i;
+    return -1;
+}
+
+const wchar_t* Config::PanelSymbol(const wchar_t* selected) const {
+    if (FindSymbol(selected) >= 0) return selected;
+    if (FindSymbol(primary) >= 0) return primary;
+    return count ? symbols[0] : L"";
+}
+
+void Config::RetargetSymbol(int index, const wchar_t* replacement) {
+    wchar_t* selections[] = {primary, moveSymbol, seasonSymbol};
+    for (auto* selected : selections) {
+        if (!_wcsicmp(selected, symbols[index]))
+            wcscpy_s(selected, kSymbolCap, replacement);
+    }
+}
+
 static void DefaultWatchlist(Config* c) {
     c->count = 3;
     wcsncpy_s(c->symbols[0], L"BTC-USD", _TRUNCATE);
@@ -105,6 +129,7 @@ void ConfigLoad(Config* c, const wchar_t* path) {
     *c = {};
     c->topmost = true;
     c->snap = true;
+    c->seasonYears = 1;
     DefaultWatchlist(c);
     if (path) wcsncpy_s(c->iniPath, path, _TRUNCATE);
     else ConfigResolveIniPath(c);
@@ -136,10 +161,7 @@ void ConfigLoad(Config* c, const wchar_t* path) {
             wchar_t norm[kSymbolCap];
             SymbolNormalize(tok, norm, kSymbolCap);
             if (!SymbolValid(norm)) continue;
-            bool dup = false;
-            for (int i = 0; i < c->count; i++)
-                if (!_wcsicmp(c->symbols[i], norm)) dup = true;
-            if (dup) continue;
+            if (c->FindSymbol(norm) >= 0) continue;
             wcsncpy_s(c->symbols[c->count++], norm, _TRUNCATE);
         }
         if (!empty && c->count == 0) DefaultWatchlist(c);
@@ -155,18 +177,17 @@ void ConfigLoad(Config* c, const wchar_t* path) {
         }
     }
 
-    GetPrivateProfileStringW(L"watch", L"primary", L"", buf, 512, c->iniPath);
-    c->primary[0] = 0;
-    if (buf[0]) {
-        wchar_t norm[kSymbolCap];
-        SymbolNormalize(buf, norm, kSymbolCap);
-        for (int i = 0; i < c->count; i++) {
-            if (!_wcsicmp(c->symbols[i], norm)) {
-                wcsncpy_s(c->primary, norm, _TRUNCATE);
-                break;
-            }
-        }
-    }
+    int years = IniInt(c->iniPath, L"season", L"years", 1);
+    c->seasonYears = years == 4 ? 4 : 1;
+    c->seasonPlaced = IniInt(c->iniPath, L"season", L"placed", 0) != 0;
+    auto loadSelection = [&](const wchar_t* section, const wchar_t* key, wchar_t* selected) {
+        GetPrivateProfileStringW(section, key, L"", buf, _countof(buf), c->iniPath);
+        SymbolNormalize(buf, selected, kSymbolCap);
+        if (c->FindSymbol(selected) < 0) selected[0] = 0;
+    };
+    loadSelection(L"season", L"symbol", c->seasonSymbol);
+    loadSelection(L"move", L"symbol", c->moveSymbol);
+    loadSelection(L"watch", L"primary", c->primary);
 }
 
 static void IniWrite(const wchar_t* path, const wchar_t* sec, const wchar_t* key, const wchar_t* val) {
@@ -190,6 +211,11 @@ void ConfigSave(const Config* c) {
     }
     IniWrite(c->iniPath, L"watch", L"symbols", list);
     IniWrite(c->iniPath, L"watch", L"primary", c->primary);
+    IniWrite(c->iniPath, L"season", L"symbol", c->seasonSymbol);
+    IniWrite(c->iniPath, L"move", L"symbol", c->moveSymbol);
+    swprintf_s(buf, L"%d", c->seasonYears == 4 ? 4 : 1);
+    IniWrite(c->iniPath, L"season", L"years", buf);
+    IniWrite(c->iniPath, L"season", L"placed", c->seasonPlaced ? L"1" : L"0");
 
     wchar_t cols[256]{};
     for (int i = 0; i < c->count; i++) {
@@ -199,4 +225,39 @@ void ConfigSave(const Config* c) {
         wcscat_s(cols, one);
     }
     IniWrite(c->iniPath, L"watch", L"colors", cols);
+}
+
+bool AutostartIsEnabled() {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    wchar_t val[MAX_PATH * 2];
+    DWORD type = 0, size = sizeof(val);
+    LONG rc = RegQueryValueExW(key, kRunValue, NULL, &type, (LPBYTE)val, &size);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ);
+}
+
+bool AutostartSet(bool enable) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS)
+        return false;
+    LONG rc;
+    if (enable) {
+        wchar_t path[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+        if (!n || n >= MAX_PATH) {
+            RegCloseKey(key);
+            return false;
+        }
+        wchar_t quoted[MAX_PATH + 4];
+        swprintf_s(quoted, L"\"%s\"", path);
+        rc = RegSetValueExW(key, kRunValue, 0, REG_SZ, (const BYTE*)quoted,
+                            (DWORD)((wcslen(quoted) + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(key, kRunValue);
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
 }

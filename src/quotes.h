@@ -31,7 +31,10 @@ struct QuoteSeries {
     bool ok;
     bool stale;
     bool partial;
+    bool historyGap;
     bool hasChange;
+    int64_t priceTime;    // observation time, distinct from the request time
+    int64_t refreshedAt;
     float lastPrice;
     float prevClose;
     float changePct;
@@ -48,7 +51,7 @@ struct QuoteCache {
     QuoteSeries series[kMaxInstruments];
 
     void Sync(const wchar_t symbols[][kSymbolCap], int symbolCount);
-    // False if the current watchlist contains symbols not in this request.
+    // False for missing symbols or an actual gap, not a failed request.
     bool Merge(const QuoteCache& fetched);
 };
 
@@ -56,6 +59,7 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
 const wchar_t* QuotesHistoryRange(int hours);
 bool QuotesNeedsHistory(const QuoteSeries& series, int hours, int64_t now);
 bool QuotesFetchOne(const wchar_t* symbol, const wchar_t* range, QuoteSeries* out);
+bool QuotesFetchDaily(const wchar_t* symbol, int64_t from, int64_t to, QuoteSeries* out);
 void QuotesCopyKeepOld(QuoteSeries* dst, const QuoteSeries* fetched);
 // Returns false when the short update does not overlap the stored bars.
 bool QuotesMergeRecent(QuoteSeries* dst, const QuoteSeries* fetched);
