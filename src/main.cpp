@@ -28,6 +28,7 @@ struct App {
     UINT taskbarCreated;
     bool trayAdded;
     int minW;
+    int minH;
     SnapTargets snapTargets;
     DWORD trayPx[kTrayMaxSize * kTrayMaxSize];
     int traySize;
@@ -51,6 +52,8 @@ static int64_t UnixNow() {
 static void ApplyLayered(HWND hwnd) {
     LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
     ex |= WS_EX_LAYERED;
+    ex &= ~WS_EX_TOOLWINDOW;
+    ex &= ~WS_EX_TRANSPARENT;
     if (g.cfg.topmost) ex |= WS_EX_TOPMOST;
     else ex &= ~WS_EX_TOPMOST;
     SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
@@ -148,11 +151,14 @@ static void StartRefresh() {
     if (g.hwnd) gRefresh.Start(g.hwnd, g.cache, VisibleHours(), UnixNow());
 }
 
+static void SyncMinSize();
+
 static void WatchlistChanged(bool fetch) {
     g.cache.Sync(g.cfg.symbols, g.cfg.count);
     g.render.hoverHitCount = 0;
     ConfigSave(&g.cfg);
     RefreshTray();
+    SyncMinSize();
     InvalidateRect(g.hwnd, NULL, FALSE);
     if (fetch) StartRefresh();
 }
@@ -168,7 +174,7 @@ static void RaiseHud() {
 static void ResetPosition() {
     RECT r;
     ConfigDefaultRect(&r, g.dpi);
-    SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, ConfigFixedHeight(g.dpi),
+    SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     CaptureRect();
     SaveSoon();
@@ -196,7 +202,7 @@ static void ApplySnap(RECT& bounds, UINT edge) {
     mi.cbSize = sizeof(mi);
     HMONITOR monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
     const RECT* work = GetMonitorInfoW(monitor, &mi) ? &mi.rcWork : nullptr;
-    int guides = g.snapTargets.Adjust(bounds, edge, g.minW, g.dpi, work);
+    int guides = g.snapTargets.Adjust(bounds, edge, g.minW, g.minH, g.dpi, work);
     if (guides != g.render.snapGuide) {
         g.render.snapGuide = guides;
         InvalidateRect(g.hwnd, NULL, FALSE);
@@ -366,30 +372,49 @@ static void RemoveInstrument(int index) {
     WatchlistChanged(false);
 }
 
-static LRESULT HitTest(HWND hwnd, int x) {
+static LRESULT HitTest(HWND hwnd, int x, int y) {
     RECT wr;
     GetWindowRect(hwnd, &wr);
+    POINT pt{x, y};
+    ScreenToClient(hwnd, &pt);
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    if (HitButton(g.render, cr.right, cr.bottom, pt.x, pt.y) != BTN_NONE) return HTCLIENT;
+    if (HitLabel(g.render, pt.x, pt.y) >= 0) return HTCLIENT;
     int border = DpiScale(6, g.dpi);
     bool left = x < wr.left + border;
     bool right = x >= wr.right - border;
+    bool top = y < wr.top + border;
+    bool bottom = y >= wr.bottom - border;
+    if (top && left) return HTTOPLEFT;
+    if (top && right) return HTTOPRIGHT;
+    if (bottom && left) return HTBOTTOMLEFT;
+    if (bottom && right) return HTBOTTOMRIGHT;
     if (left) return HTLEFT;
     if (right) return HTRIGHT;
+    if (top) return HTTOP;
+    if (bottom) return HTBOTTOM;
     return HTCLIENT;
 }
 
-static void SyncMinWidth() {
-    int next = MinClientWidth(g.dpi, g.render.labelColW);
-    if (next < 1) next = 1;
-    g.minW = next;
+static void SyncMinSize() {
+    int nextW = MinClientWidth(g.dpi, g.render.labelColW);
+    int nextH = MinClientHeight(g.render, &g.cache, g.cfg.primary);
+    if (nextW < 1) nextW = 1;
+    if (nextH < 1) nextH = 1;
+    g.minW = nextW;
+    g.minH = nextH;
     if (!g.hwnd) return;
     RECT cr;
     GetClientRect(g.hwnd, &cr);
-    if (cr.right >= g.minW) return;
+    if (cr.right >= g.minW && cr.bottom >= g.minH) return;
     RECT wr;
     GetWindowRect(g.hwnd, &wr);
-    int w = (wr.right - wr.left) + (g.minW - cr.right);
-    SetWindowPos(g.hwnd, NULL, wr.left, wr.top, w, wr.bottom - wr.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    int w = wr.right - wr.left;
+    int h = wr.bottom - wr.top;
+    if (cr.right < g.minW) w += g.minW - cr.right;
+    if (cr.bottom < g.minH) h += g.minH - cr.bottom;
+    SetWindowPos(g.hwnd, NULL, wr.left, wr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void Paint(HWND hwnd) {
@@ -404,7 +429,7 @@ static void Paint(HWND hwnd) {
     model.now = UnixNow();
     if (hdc && g.render.dpi) RenderPaint(g.render, hdc, cr, model);
     EndPaint(hwnd, &ps);
-    SyncMinWidth();
+    SyncMinSize();
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -432,20 +457,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_NCPAINT:
         return 0;
     case WM_NCHITTEST:
-        return HitTest(hwnd, GET_X_LPARAM(lParam));
+        return HitTest(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
     case WM_GETMINMAXINFO: {
+        DefWindowProcW(hwnd, msg, wParam, lParam);
         MINMAXINFO* mm = (MINMAXINFO*)lParam;
         mm->ptMinTrackSize.x = g.minW > 0 ? g.minW : MinClientWidth(g.dpi, g.render.labelColW);
-        mm->ptMinTrackSize.y = ConfigFixedHeight(g.dpi);
-        mm->ptMaxTrackSize.y = ConfigFixedHeight(g.dpi);
+        mm->ptMinTrackSize.y = g.minH > 0 ? g.minH : HeadingHeight(g.dpi);
         return 0;
     }
     case WM_DPICHANGED: {
         g.dpi = HIWORD(wParam);
         RenderSetDpi(&g.render, g.dpi);
         g.minW = MinClientWidth(g.dpi, g.render.labelColW);
+        g.minH = MinClientHeight(g.render, &g.cache, g.cfg.primary);
         RECT* rec = (RECT*)lParam;
-        SetWindowPos(hwnd, NULL, rec->left, rec->top, rec->right - rec->left, ConfigFixedHeight(g.dpi),
+        int h = rec->bottom - rec->top;
+        if (h < g.minH) h = g.minH;
+        SetWindowPos(hwnd, NULL, rec->left, rec->top, rec->right - rec->left, h,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -459,7 +487,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_SIZING: {
         RECT* r = (RECT*)lParam;
-        r->bottom = r->top + ConfigFixedHeight(g.dpi);
         ApplySnap(*r, static_cast<UINT>(wParam));
         if (r->right - r->left < g.minW) {
             if (wParam == WMSZ_LEFT || wParam == WMSZ_TOPLEFT || wParam == WMSZ_BOTTOMLEFT)
@@ -467,13 +494,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             else
                 r->right = r->left + g.minW;
         }
+        if (r->bottom - r->top < g.minH) {
+            if (wParam == WMSZ_TOP || wParam == WMSZ_TOPLEFT || wParam == WMSZ_TOPRIGHT)
+                r->top = r->bottom - g.minH;
+            else
+                r->bottom = r->top + g.minH;
+        }
         return TRUE;
     }
     case WM_WINDOWPOSCHANGING: {
         WINDOWPOS* wp = (WINDOWPOS*)lParam;
         if (!(wp->flags & SWP_NOSIZE)) {
-            wp->cy = ConfigFixedHeight(g.dpi);
             if (wp->cx < g.minW) wp->cx = g.minW;
+            if (g.minH > 0 && wp->cy < g.minH) wp->cy = g.minH;
         }
         break;
     }
@@ -490,10 +523,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, kTimerSave);
             CaptureRect();
             ConfigSave(&g.cfg);
-        } else if (wParam == kTimerHover) {
-            KillTimer(hwnd, kTimerHover);
-            g.render.btnAlpha = g.render.hoverWindow ? 0.85f : 0.55f;
-            InvalidateRect(hwnd, NULL, FALSE);
         } else if (wParam == kTimerLongPress) {
             KillTimer(hwnd, kTimerLongPress);
             if (g.pressLabel >= 0) {
@@ -518,7 +547,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         TrackMouseEvent(&tme);
         if (!g.render.hoverWindow) {
             g.render.hoverWindow = true;
-            SetTimer(hwnd, kTimerHover, 120, NULL);
         }
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (msg == WM_NCMOUSEMOVE) ScreenToClient(hwnd, &pt);
@@ -557,12 +585,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g.render.hoverBtn = BTN_NONE;
         g.render.hoverLabel = -1;
         g.render.hoverHitCount = 0;
-        SetTimer(hwnd, kTimerHover, 120, NULL);
+        InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && g.addWnd) {
+            CloseAdd();
+            return 0;
+        }
+        break;
     case WM_LBUTTONDOWN: {
         RECT cr; GetClientRect(hwnd, &cr);
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+        if (HitButton(g.render, cr.right, cr.bottom, x, y) != BTN_NONE) return 0;
         int lab = HitLabel(g.render, x, y);
         if (lab >= 0) {
             g.pressLabel = lab;
@@ -594,7 +629,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         else if (b == BTN_PIN) ToggleTopmost();
         else if (b == BTN_MIN) ShowWindow(hwnd, SW_MINIMIZE);
         else if (b == BTN_CLOSE) DestroyWindow(hwnd);
-        else if (b == BTN_ADD) OpenAdd();
+        else if (b == BTN_ADD) {
+            if (g.addWnd) CloseAdd();
+            else OpenAdd();
+        }
         else {
             int lab = HitLabel(g.render, x, y);
             if (lab >= 0) TogglePrimary(lab);
@@ -671,6 +709,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.cache.Sync(g.cfg.symbols, g.cfg.count);
     g.dpi = GetDpiForSystem();
     g.minW = MinClientWidth(g.dpi, 0);
+    g.minH = HeadingHeight(g.dpi);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -730,18 +769,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
     g.dpi = GetDpiForWindow(g.hwnd);
+    RenderInit(&g.render, g.dpi);
     g.minW = MinClientWidth(g.dpi, g.render.labelColW);
+    g.minH = MinClientHeight(g.render, &g.cache, g.cfg.primary);
     if (!g.cfg.hasPos) {
         ConfigDefaultRect(&r, g.dpi);
         SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
         GetWindowRect(g.hwnd, &r);
-        SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, ConfigFixedHeight(g.dpi),
+        int h = r.bottom - r.top;
+        if (h < g.minH) h = g.minH;
+        SetWindowPos(g.hwnd, NULL, r.left, r.top, r.right - r.left, h,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    RenderInit(&g.render, g.dpi);
     g.render.topmost = g.cfg.topmost;
     g.render.snap = g.cfg.snap;
     ApplyLayered(g.hwnd);
@@ -749,7 +791,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    int corner = DWMWCP_ROUND;
+    // Rounded corners make Windows fade this HUD when the other monitor sits above it.
+    int corner = DWMWCP_DONOTROUND;
     DwmSetWindowAttribute(g.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     COLORREF border = kBorder;
     DwmSetWindowAttribute(g.hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));

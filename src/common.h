@@ -35,6 +35,9 @@
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
 #endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
@@ -46,7 +49,6 @@ static const UINT kTrayMsg = WM_APP + 1;
 static const UINT kFetchMsg = WM_APP + 2;
 static const UINT kTimerRefresh = 1;
 static const UINT kTimerSave = 2;
-static const UINT kTimerHover = 3;
 static const UINT kTimerLongPress = 4;
 static const int kMaxHoverHits = 16;
 

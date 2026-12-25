@@ -39,7 +39,6 @@ struct RenderState {
     bool topmost;
     bool snap;
     int snapGuide;
-    float btnAlpha;
     LabelHit labels[kMaxInstruments];
     int labelCount;
     BlockHit blocks[kMaxPeriods];
@@ -50,6 +49,8 @@ struct RenderState {
     RECT addRc;
     RECT plotRc;
     int labelColW;
+    int labelH;
+    int labelBoldH;
 };
 
 struct ChartModel {
@@ -63,10 +64,13 @@ void RenderInit(RenderState* rs, UINT dpi);
 void RenderShutdown(RenderState* rs);
 void RenderSetDpi(RenderState* rs, UINT dpi);
 RECT ButtonClusterRect(int clientW, int clientH, UINT dpi);
+RECT ButtonBackgroundRect(RECT cell, UINT dpi);
 HudButton HitButton(const RenderState& rs, int clientW, int clientH, int x, int y);
 int HitLabel(const RenderState& rs, int x, int y);
 int HitBlocks(const RenderState& rs, int x, int y, int* out, int maxOut);
+int HeadingHeight(UINT dpi);
 int MinClientWidth(UINT dpi, int labelColW);
+int MinClientHeight(const RenderState& rs, const QuoteCache* cache, const wchar_t* primary);
 int PlotHours(const RECT& client, UINT dpi, int labelColW);
 void RenderUpdateLabelCol(RenderState& rs, HDC hdc, const QuoteCache* cache);
 void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel& model);

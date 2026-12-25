@@ -25,8 +25,8 @@ Yahoo symbols work as-is, including suffixes such as `QDVE.DE`. A few common nam
 ## Use
 
 - Drag the background to move the window.
-- Drag the left or right edge to change the width, and with it the history length. The height stays fixed.
-- **Add** opens a ticker field and a colour box. Enter confirms, Escape cancels. The watchlist holds at most eight symbols.
+- Drag an edge or corner to change the size. Width changes the history length. Height can grow without a maximum. With no tickers, the minimum height leaves the same space above and below the window buttons. Each ticker adds one text line, and the last label keeps a small margin above the bottom edge.
+- **Add** opens a ticker field and a colour box. Press **Add** again or Escape to close it. Enter confirms. The watchlist holds at most eight symbols.
 - Click a price label to toggle the primary. Hold a label to edit its symbol or colour. Right-click a label to remove it.
 - The buttons in the top-right corner pin the window on top, snap it while moving or resizing, hide it to the taskbar, or quit.
 - Left-click the tray icon to show the window.

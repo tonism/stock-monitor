@@ -44,13 +44,15 @@ struct NearestEdge {
     }
 };
 
-int SnapTargets::Adjust(RECT& r, UINT edge, int minWidth, UINT dpi, const RECT* work) const {
+int SnapTargets::Adjust(RECT& r, UINT edge, int minWidth, int minHeight, UINT dpi, const RECT* work) const {
     const int limit = DpiScale(12, dpi) + 1;
     const int gap = DpiScale(28, dpi);
     const bool moving = edge == 0;
     const bool left = edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT;
     const bool right = edge == WMSZ_RIGHT || edge == WMSZ_TOPRIGHT || edge == WMSZ_BOTTOMRIGHT;
-    if (!moving && !left && !right) return 0;
+    const bool top = edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT;
+    const bool bottom = edge == WMSZ_BOTTOM || edge == WMSZ_BOTTOMLEFT || edge == WMSZ_BOTTOMRIGHT;
+    if (!moving && !left && !right && !top && !bottom) return 0;
 
     NearestEdge x{limit}, y{limit};
     auto horizontal = [&](int target) {
@@ -59,15 +61,21 @@ int SnapTargets::Adjust(RECT& r, UINT edge, int minWidth, UINT dpi, const RECT* 
         if (moving || (right && target - r.left >= minWidth))
             x.Consider(r.right, target, kGuideRight);
     };
+    auto vertical = [&](int target) {
+        if (moving || (top && r.bottom - target >= minHeight))
+            y.Consider(r.top, target, kGuideTop);
+        if (moving || (bottom && target - r.top >= minHeight))
+            y.Consider(r.bottom, target, kGuideBottom);
+    };
     if (work) {
         if (moving || (left && r.right - work->left >= minWidth))
             x.Consider(r.left, work->left, kGuideLeft);
         if (moving || (right && work->right - r.left >= minWidth))
             x.Consider(r.right, work->right, kGuideRight);
-        if (moving) {
+        if (moving || (top && r.bottom - work->top >= minHeight))
             y.Consider(r.top, work->top, kGuideTop);
+        if (moving || (bottom && work->bottom - r.top >= minHeight))
             y.Consider(r.bottom, work->bottom, kGuideBottom);
-        }
     }
 
     for (const RECT& other : windows) {
@@ -75,19 +83,24 @@ int SnapTargets::Adjust(RECT& r, UINT edge, int minWidth, UINT dpi, const RECT* 
             other.right < r.left - gap || other.left > r.right + gap) continue;
         horizontal(other.left);
         horizontal(other.right);
-        if (moving) {
-            y.Consider(r.top, other.top, kGuideTop);
-            y.Consider(r.top, other.bottom, kGuideTop);
-            y.Consider(r.bottom, other.top, kGuideBottom);
-            y.Consider(r.bottom, other.bottom, kGuideBottom);
-        } else {
+        vertical(other.top);
+        vertical(other.bottom);
+        if (!moving && (left || right)) {
             // Matching widths is just another candidate for the moving edge.
             const int width = other.right - other.left;
             horizontal(left ? r.right - width : r.left + width);
         }
+        if (!moving && (top || bottom)) {
+            const int height = other.bottom - other.top;
+            vertical(top ? r.bottom - height : r.top + height);
+        }
     }
     if (moving) OffsetRect(&r, x.shift, y.shift);
-    else if (left) r.left += x.shift;
-    else r.right += x.shift;
+    else {
+        if (left) r.left += x.shift;
+        else if (right) r.right += x.shift;
+        if (top) r.top += y.shift;
+        else if (bottom) r.bottom += y.shift;
+    }
     return x.guide | y.guide;
 }

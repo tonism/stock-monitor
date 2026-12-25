@@ -15,5 +15,5 @@ struct SnapTargets {
     void Capture();
 
     // edge == 0 moves the whole window; WMSZ_* adjusts only the dragged edge.
-    int Adjust(RECT& bounds, UINT edge, int minWidth, UINT dpi, const RECT* work) const;
+    int Adjust(RECT& bounds, UINT edge, int minWidth, int minHeight, UINT dpi, const RECT* work) const;
 };

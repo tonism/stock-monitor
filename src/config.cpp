@@ -3,7 +3,7 @@
 #include <shlobj.h>
 #include <limits.h>
 
-int ConfigFixedHeight(UINT dpi) {
+int ConfigDefaultHeight(UINT dpi) {
     return DpiScale(228, dpi);
 }
 
@@ -48,7 +48,7 @@ static void ConfigResolveIniPath(Config* c) {
 
 void ConfigDefaultRect(RECT* out, UINT dpi) {
     int w = DpiScale(560, dpi);
-    int h = ConfigFixedHeight(dpi);
+    int h = ConfigDefaultHeight(dpi);
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int margin = DpiScale(12, dpi);

@@ -17,4 +17,4 @@ void ConfigLoad(Config* c, const wchar_t* path = nullptr);
 void ConfigSave(const Config* c);
 void ConfigDefaultRect(RECT* out, UINT dpi);
 void ConfigClampRect(RECT* r);
-int ConfigFixedHeight(UINT dpi);
+int ConfigDefaultHeight(UINT dpi);

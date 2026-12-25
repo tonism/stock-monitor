@@ -7,6 +7,7 @@ static constexpr HudButton kWindowButtons[] = {BTN_PIN, BTN_SNAP, BTN_MIN, BTN_C
 static constexpr int kButtonCount = _countof(kWindowButtons);
 static constexpr int kButtonSize = 22;
 static constexpr int kButtonInset = 4;
+static constexpr int kButtonBgGap = 2;
 
 static HFONT MakeFont(UINT dpi, int dip, int weight) {
     int px = -DpiScale(dip, dpi);
@@ -58,7 +59,6 @@ static const wchar_t* SessionKindName(SessionKind kind) {
 
 void RenderInit(RenderState* rs, UINT dpi) {
     *rs = {};
-    rs->btnAlpha = 0.55f;
     rs->hoverLabel = -1;
     rs->hoverHitCount = 0;
     RenderSetDpi(rs, dpi);
@@ -81,6 +81,16 @@ void RenderShutdown(RenderState* rs) {
     rs->fontName = rs->fontSmall = rs->fontBold = rs->fontTiny = nullptr;
 }
 
+static int MeasureFontHeight(HFONT font) {
+    HDC hdc = GetDC(nullptr);
+    HGDIOBJ old = SelectObject(hdc, font);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    SelectObject(hdc, old);
+    ReleaseDC(nullptr, hdc);
+    return tm.tmHeight > 0 ? tm.tmHeight : 1;
+}
+
 void RenderSetDpi(RenderState* rs, UINT dpi) {
     RenderShutdown(rs);
     rs->dpi = dpi;
@@ -89,6 +99,8 @@ void RenderSetDpi(RenderState* rs, UINT dpi) {
     rs->fontSmall = MakeFont(dpi, 11, FW_NORMAL);
     rs->fontBold = MakeFont(dpi, 11, FW_BOLD);
     rs->fontTiny = MakeFont(dpi, 10, FW_NORMAL);
+    rs->labelH = MeasureFontHeight(rs->fontSmall);
+    rs->labelBoldH = MeasureFontHeight(rs->fontBold);
 }
 
 static int LabelColWidth(const RenderState& rs) {
@@ -96,23 +108,40 @@ static int LabelColWidth(const RenderState& rs) {
     return DpiScale(96, rs.dpi);
 }
 
+int HeadingHeight(UINT dpi) {
+    return DpiScale(kButtonInset, dpi) + DpiScale(kButtonSize, dpi) + DpiScale(kButtonInset, dpi);
+}
+
+static int LabelBottomMargin(UINT dpi) {
+    return DpiScale(2, dpi);
+}
+
 int MinClientWidth(UINT dpi, int labelColW) {
     int labels = labelColW > 0 ? labelColW : DpiScale(96, dpi);
     int plot = 24;
-    int left = DpiScale(6, dpi);
-    int minW = left + plot + labels;
+    int minW = plot + labels;
     int headerMin = 2 * DpiScale(kButtonInset, dpi) + DpiScale(8, dpi)
                   + (1 + kButtonCount) * DpiScale(kButtonSize, dpi);
     if (minW < headerMin) minW = headerMin;
     return minW;
 }
 
-static int HeaderHeight(UINT dpi) {
-    return DpiScale(26, dpi);
+int MinClientHeight(const RenderState& rs, const QuoteCache* cache, const wchar_t* primary) {
+    if (!cache || cache->count < 1) return HeadingHeight(rs.dpi);
+    int h = DpiScale(kButtonInset, rs.dpi) + DpiScale(kButtonSize, rs.dpi);
+    int normal = rs.labelH > 0 ? rs.labelH : DpiScale(16, rs.dpi);
+    int bold = rs.labelBoldH > 0 ? rs.labelBoldH : normal;
+    for (int i = 0; i < cache->count; i++) {
+        bool isPrimary = primary && primary[0] && !_wcsicmp(cache->series[i].symbol, primary);
+        h += isPrimary ? bold : normal;
+    }
+    h += LabelBottomMargin(rs.dpi);
+    return h;
 }
 
 int PlotHours(const RECT& client, UINT dpi, int labelColW) {
-    int plotW = (client.right - client.left) - labelColW - DpiScale(6, dpi);
+    (void)dpi;
+    int plotW = (client.right - client.left) - labelColW;
     if (plotW < 24) plotW = 24;
     return plotW;
 }
@@ -129,9 +158,40 @@ RECT ButtonClusterRect(int clientW, int clientH, UINT dpi) {
     return r;
 }
 
+RECT ButtonBackgroundRect(RECT cell, UINT dpi) {
+    int gap = DpiScale(kButtonBgGap, dpi);
+    if (gap < 2) gap = 2;
+    int cellW = cell.right - cell.left;
+    int cellH = cell.bottom - cell.top;
+    int bgW = cellW - gap;
+    int bgH = cellH - gap;
+    if (bgW < 1) bgW = 1;
+    if (bgH < 1) bgH = 1;
+    RECT bg;
+    bg.left = cell.left + (cellW - bgW) / 2;
+    bg.top = cell.top + (cellH - bgH) / 2;
+    bg.right = bg.left + bgW;
+    bg.bottom = bg.top + bgH;
+    return bg;
+}
+
+static void DrawButtonBackground(HDC hdc, RECT cell, UINT dpi) {
+    RECT bg = ButtonBackgroundRect(cell, dpi);
+    HBRUSH brush = CreateSolidBrush(kBg);
+    FillRect(hdc, &bg, brush);
+    DeleteObject(brush);
+}
+
 HudButton HitButton(const RenderState& rs, int clientW, int clientH, int x, int y) {
     POINT pt{x, y};
-    if (PtInRect(&rs.addRc, pt)) return BTN_ADD;
+    RECT add = rs.addRc;
+    if (add.right <= add.left) {
+        add.left = DpiScale(kButtonInset, rs.dpi);
+        add.top = DpiScale(kButtonInset, rs.dpi);
+        add.right = add.left + DpiScale(kButtonSize, rs.dpi);
+        add.bottom = add.top + DpiScale(kButtonSize, rs.dpi);
+    }
+    if (PtInRect(&add, pt)) return BTN_ADD;
     RECT c = ButtonClusterRect(clientW, clientH, rs.dpi);
     if (!PtInRect(&c, pt)) return BTN_NONE;
     return kWindowButtons[(x - c.left) / DpiScale(kButtonSize, rs.dpi)];
@@ -269,40 +329,39 @@ static int TimeToX(int64_t t, int64_t t0, const RECT& plot) {
     return plot.left + (int)(hours + (hours >= 0 ? 0.5 : -0.5));
 }
 
-static int ClampLabelTop(int top, int header, int bottom, int labelH) {
-    if (top < header) return header;
-    if (top + labelH > bottom) return bottom - labelH;
-    return top;
-}
-
-static bool LabelOverlaps(int top, int other, int labelH, int gap) {
-    return top < other + labelH + gap && other < top + labelH + gap;
-}
-
-static bool LabelSlotFree(int top, const int* placed, const bool* used, int n, int labelH, int gap) {
-    for (int i = 0; i < n; i++) {
-        if (used[i] && LabelOverlaps(top, placed[i], labelH, gap)) return false;
+static void PackLabels(int* placed, const int* prefer, const int* heights, int n,
+                       int ceiling, int bottom, int gap) {
+    if (n < 1) return;
+    int order[kMaxInstruments];
+    for (int i = 0; i < n; i++) order[i] = i;
+    for (int a = 0; a < n; a++) {
+        for (int b = a + 1; b < n; b++) {
+            if (prefer[order[b]] < prefer[order[a]]) {
+                int t = order[a]; order[a] = order[b]; order[b] = t;
+            }
+        }
     }
-    return true;
-}
-
-static int NearestFreeLabel(int prefer, int header, int bottom, int labelH, int gap,
-                            const int* placed, const bool* used, int n) {
-    int start = ClampLabelTop(prefer, header, bottom, labelH);
-    if (LabelSlotFree(start, placed, used, n, labelH, gap)) return start;
-    int maxD = bottom - header;
-    if (maxD < 1) maxD = 1;
-    for (int d = 1; d <= maxD; d++) {
-        int up = start - d;
-        int dn = start + d;
-        bool upOk = up >= header && up + labelH <= bottom &&
-                    LabelSlotFree(up, placed, used, n, labelH, gap);
-        bool dnOk = dn >= header && dn + labelH <= bottom &&
-                    LabelSlotFree(dn, placed, used, n, labelH, gap);
-        if (upOk) return up;
-        if (dnOk) return dn;
+    int cursor = ceiling;
+    for (int a = 0; a < n; a++) {
+        int i = order[a];
+        int top = prefer[i];
+        if (top < cursor) top = cursor;
+        placed[i] = top;
+        cursor = top + heights[i] + gap;
     }
-    return start;
+    int last = order[n - 1];
+    int overflow = placed[last] + heights[last] - bottom;
+    if (overflow > 0) {
+        for (int i = 0; i < n; i++) placed[i] -= overflow;
+    }
+    if (n > 0 && placed[order[0]] < ceiling) {
+        cursor = ceiling;
+        for (int a = 0; a < n; a++) {
+            int i = order[a];
+            placed[i] = cursor;
+            cursor += heights[i] + gap;
+        }
+    }
 }
 
 static int PriceToY(float price, float lo, float hi, const RECT& plot) {
@@ -365,13 +424,14 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
     FillRect(hdc, &client, bg);
     DeleteObject(bg);
 
-    int header = HeaderHeight(rs.dpi);
+    RECT buttons = ButtonClusterRect(w, h, rs.dpi);
+    int heading = (model.cache && model.cache->count > 0) ? buttons.bottom : HeadingHeight(rs.dpi);
     RenderUpdateLabelCol(rs, hdc, model.cache);
     int labelW = LabelColWidth(rs);
-    rs.plotRc.left = DpiScale(6, rs.dpi);
-    rs.plotRc.top = header;
+    rs.plotRc.left = 0;
+    rs.plotRc.top = 0;
     rs.plotRc.right = w - labelW;
-    rs.plotRc.bottom = h - DpiScale(6, rs.dpi);
+    rs.plotRc.bottom = h;
     rs.addRc.left = DpiScale(kButtonInset, rs.dpi);
     rs.addRc.top = DpiScale(kButtonInset, rs.dpi);
     rs.addRc.right = rs.addRc.left + DpiScale(kButtonSize, rs.dpi);
@@ -451,16 +511,20 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
 
     rs.labelCount = 0;
     SetBkMode(hdc, TRANSPARENT);
-    int labelH = DpiScale(16, rs.dpi);
-    int gap = DpiScale(2, rs.dpi);
-    int labelBottom = h - DpiScale(4, rs.dpi);
+    int labelBottom = h - (cache && cache->count > 0 ? LabelBottomMargin(rs.dpi) : 0);
+    if (labelBottom < heading) labelBottom = heading;
     if (cache) {
         int prefer[kMaxInstruments];
         int placed[kMaxInstruments];
-        bool used[kMaxInstruments];
-        int order[kMaxInstruments];
+        int heights[kMaxInstruments];
         int nPlace = cache->count;
+        int stack = 0;
+        int normalH = rs.labelH > 0 ? rs.labelH : DpiScale(16, rs.dpi);
+        int boldH = rs.labelBoldH > 0 ? rs.labelBoldH : normalH;
         for (int i = 0; i < nPlace; i++) {
+            bool primary = i == primaryIndex;
+            heights[i] = primary ? boldH : normalH;
+            stack += heights[i];
             int endY = (rs.plotRc.top + rs.plotRc.bottom) / 2;
             if (cache->series[i].ok && visOk[i]) {
                 for (int b = cache->series[i].barCount - 1; b >= 0; b--) {
@@ -470,28 +534,12 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
                     break;
                 }
             }
-            prefer[i] = endY - labelH / 2;
-            placed[i] = prefer[i];
-            used[i] = false;
-            order[i] = i;
+            prefer[i] = endY - heights[i] / 2;
         }
-        if (primaryIndex >= 0 && primaryIndex < nPlace) {
-            placed[primaryIndex] = ClampLabelTop(prefer[primaryIndex], header, labelBottom, labelH);
-            used[primaryIndex] = true;
-        }
-        for (int a = 0; a < nPlace; a++) {
-            for (int b = a + 1; b < nPlace; b++) {
-                if (prefer[order[b]] < prefer[order[a]]) {
-                    int t = order[a]; order[a] = order[b]; order[b] = t;
-                }
-            }
-        }
-        for (int a = 0; a < nPlace; a++) {
-            int i = order[a];
-            if (used[i]) continue;
-            placed[i] = NearestFreeLabel(prefer[i], header, labelBottom, labelH, gap, placed, used, nPlace);
-            used[i] = true;
-        }
+        int wantGap = DpiScale(2, rs.dpi);
+        int room = labelBottom - heading;
+        int gap = (nPlace > 1 && room >= stack + (nPlace - 1) * wantGap) ? wantGap : 0;
+        PackLabels(placed, prefer, heights, nPlace, heading, labelBottom, gap);
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < nPlace; i++) {
                 bool primary = i == primaryIndex;
@@ -499,7 +547,7 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
                 if (pass == 1 && !primary) continue;
                 const QuoteSeries& s = cache->series[i];
                 RECT rc{rs.plotRc.right + DpiScale(4, rs.dpi), placed[i],
-                        w - DpiScale(4, rs.dpi), placed[i] + labelH};
+                        w - DpiScale(4, rs.dpi), placed[i] + heights[i]};
                 rs.labels[rs.labelCount].rc = rc;
                 rs.labels[rs.labelCount].index = i;
                 rs.labelCount++;
@@ -566,18 +614,23 @@ void RenderPaint(RenderState& rs, HDC dest, const RECT& client, const ChartModel
         }
     }
 
-    float alpha = rs.btnAlpha;
-    if (rs.hoverWindow && alpha < 0.75f) alpha = 0.75f;
-    COLORREF btnCol = Blend(kBg, kMuted, alpha);
-    DrawGlyphBtn(hdc, rs.addRc, BTN_ADD, rs.hoverBtn == BTN_ADD ? kText : btnCol, false);
+    COLORREF btnCol = Blend(kBg, kMuted, 0.55f);
     RECT cluster = ButtonClusterRect(w, h, rs.dpi);
     int btn = DpiScale(kButtonSize, rs.dpi);
     RECT cell{cluster.left, cluster.top, cluster.left + btn, cluster.bottom};
     for (HudButton id : kWindowButtons) {
         bool active = (id == BTN_PIN && rs.topmost) || (id == BTN_SNAP && rs.snap);
+        DrawButtonBackground(hdc, cell, rs.dpi);
         DrawGlyphBtn(hdc, cell, id, (active || rs.hoverBtn == id) ? kText : btnCol, active);
         OffsetRect(&cell, btn, 0);
     }
+
+    DrawButtonBackground(hdc, rs.addRc, rs.dpi);
+    DrawGlyphBtn(hdc, rs.addRc, BTN_ADD, rs.hoverBtn == BTN_ADD ? kText : btnCol, false);
+
+    HBRUSH borderBrush = CreateSolidBrush(kBorder);
+    FrameRect(hdc, &client, borderBrush);
+    DeleteObject(borderBrush);
 
     if (rs.snapGuide) {
         HPEN guide = CreatePen(PS_SOLID, 1, RGB(255, 196, 72));

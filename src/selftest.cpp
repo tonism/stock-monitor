@@ -34,34 +34,103 @@ static void TestControls() {
                    L"Pin, Snap, Minimize, Close hit zones");
         }
         Expect(HitButton(rs, width, 300, buttons.right, y) == BTN_NONE, L"button boundary");
+        Expect(HeadingHeight(dpi) == buttons.bottom + buttons.top,
+               L"empty heading keeps equal space above and below the buttons");
+        RECT add{DpiScale(4, dpi), DpiScale(4, dpi),
+                 DpiScale(4, dpi) + step, DpiScale(4, dpi) + step};
+        RECT addBg = ButtonBackgroundRect(add, dpi);
+        Expect(addBg.left >= add.left && addBg.top >= add.top &&
+               addBg.right <= add.right && addBg.bottom <= add.bottom &&
+               addBg.right - addBg.left == addBg.bottom - addBg.top,
+               L"Add background stays inside the button");
+        RECT prev{};
+        for (int i = 0; i < 4; ++i) {
+            RECT cell{buttons.left + i * step, buttons.top,
+                      buttons.left + (i + 1) * step, buttons.bottom};
+            RECT bg = ButtonBackgroundRect(cell, dpi);
+            Expect(bg.left >= cell.left && bg.top >= cell.top &&
+                   bg.right <= cell.right && bg.bottom <= cell.bottom &&
+                   bg.right - bg.left == addBg.right - addBg.left &&
+                   bg.bottom - bg.top == addBg.bottom - addBg.top,
+                   L"window button backgrounds match Add and stay inside");
+            if (i > 0)
+                Expect(bg.left > prev.right, L"button backgrounds do not overlap");
+            prev = bg;
+        }
+        Expect(addBg.right < buttons.left, L"Add background stays clear of the window buttons");
     }
+
+    RenderState fonts{};
+    RenderInit(&fonts, 96);
+    QuoteCache empty{};
+    Expect(MinClientHeight(fonts, &empty, L"") == HeadingHeight(96),
+           L"empty watchlist minimum is the heading line");
+    QuoteCache two{};
+    two.count = 2;
+    wcscpy_s(two.series[0].symbol, L"BTC-USD");
+    wcscpy_s(two.series[1].symbol, L"MSTR");
+    int stacked = DpiScale(4, 96) + DpiScale(22, 96) + fonts.labelH + fonts.labelBoldH + DpiScale(2, 96);
+    Expect(MinClientHeight(fonts, &two, L"MSTR") == stacked,
+           L"each instrument adds its own label height");
+
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    int paintW = 320;
+    int paintH = HeadingHeight(96);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, paintW, paintH);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    RECT client{0, 0, paintW, paintH};
+    ChartModel model{};
+    RECT buttons = ButtonClusterRect(paintW, paintH, 96);
+    int minX = buttons.left + 2 * 22 + 11;
+    int minY = buttons.top + 14;
+    fonts.hoverWindow = false;
+    fonts.hoverBtn = BTN_NONE;
+    RenderPaint(fonts, dc, client, model);
+    COLORREF idle = GetPixel(dc, minX, minY);
+    fonts.hoverWindow = true;
+    RenderPaint(fonts, dc, client, model);
+    COLORREF hovered = GetPixel(dc, minX, minY);
+    Expect(idle == hovered && idle != kText, L"window hover keeps button colour unchanged");
+    Expect(GetPixel(dc, 0, 0) == kBorder && GetPixel(dc, paintW / 2, 0) == kBorder &&
+           GetPixel(dc, 0, paintH / 2) == kBorder && GetPixel(dc, paintW - 1, paintH / 2) == kBorder &&
+           GetPixel(dc, paintW / 2, paintH - 1) == kBorder && GetPixel(dc, 1, 1) == kBg,
+           L"window edge is a 1px dark gray border");
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    RenderShutdown(&fonts);
 }
 
 static void TestSnap() {
     SnapTargets targets;
     RECT work{-1920, 0, 0, 1040};
     RECT r{-1913, 730, -1513, 1030};
-    int guides = targets.Adjust(r, 0, 200, 96, &work);
+    int guides = targets.Adjust(r, 0, 200, 100, 96, &work);
     Expect(guides == (kGuideLeft | kGuideBottom) && r.left == -1920 && r.bottom == 1040 &&
            r.right - r.left == 400 && r.bottom - r.top == 300, L"desktop corner on secondary screen");
 
     targets.windows.push_back({0, 0, 891, 408});
     r = {8, 418, 708, 760};
-    guides = targets.Adjust(r, 0, 200, 96, nullptr);
+    guides = targets.Adjust(r, 0, 200, 100, 96, nullptr);
     Expect(guides == (kGuideLeft | kGuideTop) && r.left == 0 && r.top == 408,
            L"align adjacent HUDs");
     r = {3000, 418, 3700, 760};
-    Expect(targets.Adjust(r, 0, 200, 96, nullptr) == 0 && r.top == 418,
+    Expect(targets.Adjust(r, 0, 200, 100, 96, nullptr) == 0 && r.top == 418,
            L"far window does not pull the HUD vertically");
     r = {100, 408, 980, 750};
-    Expect(targets.Adjust(r, WMSZ_RIGHT, 200, 96, nullptr) == kGuideRight &&
+    Expect(targets.Adjust(r, WMSZ_RIGHT, 200, 100, 96, nullptr) == kGuideRight &&
            r.left == 100 && r.right == 991, L"match width with left edge anchored");
     r = {14, 408, 895, 750};
-    Expect(targets.Adjust(r, WMSZ_LEFT, 200, 96, nullptr) == kGuideLeft &&
+    Expect(targets.Adjust(r, WMSZ_LEFT, 200, 100, 96, nullptr) == kGuideLeft &&
            r.left == 4 && r.right == 895, L"match width with right edge anchored");
     r = {699, 408, 900, 750};
-    Expect(!targets.Adjust(r, WMSZ_RIGHT, 200, 96, nullptr) && r.right == 900,
+    Expect(!targets.Adjust(r, WMSZ_RIGHT, 200, 100, 96, nullptr) && r.right == 900,
            L"reject snap below minimum width");
+    r = {100, 200, 500, 400};
+    Expect(targets.Adjust(r, WMSZ_BOTTOM, 200, 100, 96, nullptr) == kGuideBottom &&
+           r.top == 200 && r.bottom == 408, L"resize height snaps to a nearby edge");
 }
 
 static void TestSettings() {
