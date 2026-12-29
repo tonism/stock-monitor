@@ -456,7 +456,7 @@ bool QuotesParseChart(const char* json, const wchar_t* symbol, QuoteSeries* out)
 
 static bool HttpGet(const wchar_t* host, const wchar_t* path, char** body) {
     *body = nullptr;
-    HINTERNET ses = WinHttpOpen(L"stock-monitor/1.2.0",
+    HINTERNET ses = WinHttpOpen(L"stock-monitor/1.2.1",
                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;

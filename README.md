@@ -38,7 +38,7 @@ Yahoo symbols work as-is, including suffixes such as `QDVE.DE`. A few common nam
 - Drag an edge or corner to change the size. The minimum height fits the price labels and the three panels. With no tickers, the panels disappear and the window can shrink to the button row.
 - **Add** opens a ticker field and a colour box. Press **Add** again or Escape to close it. Enter confirms. The watchlist holds at most eight symbols.
 - Click a price label to toggle the primary. Hold a label to edit its symbol or colour. Right-click a label to remove it.
-- The buttons in the top-right corner pin the window on top, snap it while moving or resizing, hide it to the taskbar, or quit.
+- The buttons in the top-right corner pin the window on top, snap it while moving or resizing, hide the window, or quit. The app stays in the notification area.
 - Left-click the tray icon to show the window.
 - Right-click the tray icon for Show/Hide, Always on top, Start with Windows, Reset position, and Quit.
 

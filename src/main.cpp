@@ -72,8 +72,8 @@ static int64_t UnixNow() {
 
 static void ApplyLayered(HWND hwnd) {
     LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    ex |= WS_EX_LAYERED;
-    ex &= ~WS_EX_TOOLWINDOW;
+    ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+    ex &= ~WS_EX_APPWINDOW;
     ex &= ~WS_EX_TRANSPARENT;
     if (g.cfg.topmost) ex |= WS_EX_TOPMOST;
     else ex &= ~WS_EX_TOPMOST;
@@ -545,6 +545,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     switch (msg) {
+    case WM_SYSCOMMAND:
+        if ((wParam & 0xFFF0) == SC_MINIMIZE) {
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        break;
     case WM_NCCALCSIZE:
         if (wParam) {
             if (IsZoomed(hwnd)) {
@@ -748,7 +754,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         HudButton b = pressed.button;
         if (b == BTN_SNAP) ToggleSnap();
         else if (b == BTN_PIN) ToggleTopmost();
-        else if (b == BTN_MIN) ShowWindow(hwnd, SW_MINIMIZE);
+        else if (b == BTN_MIN) ShowWindow(hwnd, SW_HIDE);
         else if (b == BTN_CLOSE) DestroyWindow(hwnd);
         else if (b == BTN_ADD) {
             if (g.addWnd) CloseAdd();
@@ -879,7 +885,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     DWORD style = WS_OVERLAPPEDWINDOW | WS_MINIMIZEBOX;
-    DWORD ex = WS_EX_LAYERED | (g.cfg.topmost ? WS_EX_TOPMOST : 0);
+    DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | (g.cfg.topmost ? WS_EX_TOPMOST : 0);
     g.hwnd = CreateWindowExW(ex, kWndClass, L"stock-monitor", style,
                              r.left, r.top, r.right - r.left, r.bottom - r.top,
                              NULL, NULL, inst, NULL);
